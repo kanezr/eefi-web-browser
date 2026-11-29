@@ -10,14 +10,15 @@ CONNECT and has local tests for authentication and stream forwarding. It also
 contains a bounded WireGuard configuration parser, AllowedIPs routing policy,
 and a tested BoringTun peer engine with a connected UDP handshake/datagram
 transport. The peer engine and UDP transport are not yet connected to the
-proxy or a userspace TCP/IP stack. The current UDP transport resolves the
-configured peer endpoint through the OS resolver before its handshake when
-that endpoint is a hostname; browser-page DNS is not yet routed through this
-transport.
+proxy. A bounded smoltcp IP device adapter has been added and tested with an
+IP interface, but peer routes and TCP stream bridging are not implemented.
+The current UDP transport resolves the configured peer endpoint through the
+OS resolver before its handshake when that endpoint is a hostname;
+browser-page DNS is not yet routed through this transport.
 
-The smoltcp TCP/IP stack and proxy integration for WireGuard, Tor, kill switch,
-profile persistence, tunnel UI, and live WebView2 proxy-authentication
-verification are **not implemented**.
+The connected smoltcp TCP/IP stack and proxy integration for WireGuard, Tor,
+kill switch, profile persistence, tunnel UI, and live WebView2
+proxy-authentication verification are **not implemented**.
 The design descriptions below are the intended behavior, not claims that those
 protections are already active.
 

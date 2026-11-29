@@ -2,6 +2,7 @@ mod backend;
 mod proxy;
 mod wireguard;
 mod wireguard_config;
+mod wireguard_device;
 
 use std::{io, sync::Arc};
 
