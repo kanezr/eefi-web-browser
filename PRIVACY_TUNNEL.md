@@ -12,6 +12,8 @@ validation command that does not return private-key contents.
 
 WireGuard packet transport, Tor, kill switch, profile persistence, tunnel UI,
 and live WebView2 proxy-authentication verification are **not implemented**.
+The parsed WireGuard `AllowedIPs` have a tested longest-prefix peer lookup,
+but that routing helper is not yet connected to a packet transport.
 The design descriptions below are the intended behavior, not claims that those
 protections are already active.
 

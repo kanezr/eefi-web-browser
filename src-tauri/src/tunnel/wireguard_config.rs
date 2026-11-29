@@ -46,6 +46,25 @@ pub(crate) struct WireGuardConfig {
     pub(crate) peers: Vec<WireGuardPeer>,
 }
 
+impl WireGuardConfig {
+    #[allow(dead_code)]
+    pub(crate) fn peer_index_for_address(&self, address: IpAddr) -> Option<usize> {
+        let mut selected = None;
+        for (index, peer) in self.peers.iter().enumerate() {
+            for network in &peer.allowed_ips {
+                let more_specific = match selected {
+                    None => true,
+                    Some((_, prefix)) => network.prefix > prefix,
+                };
+                if network.contains(address) && more_specific {
+                    selected = Some((index, network.prefix));
+                }
+            }
+        }
+        selected.map(|(index, _)| index)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WireGuardInterface {
     pub(crate) private_key: WireGuardSecret,
@@ -96,6 +115,24 @@ impl IpNetwork {
             ));
         }
         Ok(Self { address, prefix })
+    }
+
+    #[allow(dead_code)]
+    fn contains(&self, address: IpAddr) -> bool {
+        let (network, address, bits) = match (self.address, address) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                (u32::from(network) as u128, u32::from(address) as u128, 32)
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                (u128::from(network), u128::from(address), 128)
+            }
+            _ => return false,
+        };
+        if self.prefix == 0 {
+            return true;
+        }
+        let mask = u128::MAX << (bits - u32::from(self.prefix));
+        network & mask == address & mask
     }
 }
 
@@ -492,6 +529,55 @@ mod tests {
                 .expect("preshared key")
                 .expose(),
             &[3; 32]
+        );
+    }
+
+    #[test]
+    fn routes_to_the_most_specific_allowed_ip_peer() {
+        let config = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.64.0.2/32, fd00::2/128\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 10.64.0.0/16, 2001:db8:64::/48\n",
+            key(1),
+            key(2),
+            key(3),
+        );
+        let config = parse_wireguard_config(&config).expect("parse config");
+
+        assert_eq!(
+            config.peer_index_for_address("10.64.12.3".parse().unwrap()),
+            Some(1)
+        );
+        assert_eq!(
+            config.peer_index_for_address("8.8.8.8".parse().unwrap()),
+            Some(0)
+        );
+        assert_eq!(
+            config.peer_index_for_address("2001:db8:64::1".parse().unwrap()),
+            Some(1)
+        );
+        assert_eq!(
+            config.peer_index_for_address("2001:4860::1".parse().unwrap()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn allowed_ip_route_rejects_addresses_outside_all_peer_prefixes() {
+        let config = minimal_config().replace("0.0.0.0/0, ::/0", "10.64.0.0/16");
+        let config = parse_wireguard_config(&config).expect("parse config");
+
+        assert_eq!(
+            config.peer_index_for_address("10.64.5.6".parse().unwrap()),
+            Some(0)
+        );
+        assert_eq!(
+            config.peer_index_for_address("10.65.5.6".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            config.peer_index_for_address("fd00::2".parse().unwrap()),
+            None
         );
     }
 
