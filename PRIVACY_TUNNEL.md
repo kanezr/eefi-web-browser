@@ -7,13 +7,17 @@ per-process credential, uses it for all page WebViews, attaches WebView2's
 Basic Authentication callback, and routes requests through the currently
 selected backend (currently direct/off only). The proxy supports HTTP and
 CONNECT and has local tests for authentication and stream forwarding. It also
-contains a bounded WireGuard configuration parser and a trusted-chrome
-validation command that does not return private-key contents.
+contains a bounded WireGuard configuration parser, AllowedIPs routing policy,
+and a tested BoringTun peer engine with a connected UDP handshake/datagram
+transport. The peer engine and UDP transport are not yet connected to the
+proxy or a userspace TCP/IP stack. The current UDP transport resolves the
+configured peer endpoint through the OS resolver before its handshake when
+that endpoint is a hostname; browser-page DNS is not yet routed through this
+transport.
 
-WireGuard packet transport, Tor, kill switch, profile persistence, tunnel UI,
-and live WebView2 proxy-authentication verification are **not implemented**.
-The parsed WireGuard `AllowedIPs` have a tested longest-prefix peer lookup,
-but that routing helper is not yet connected to a packet transport.
+The smoltcp TCP/IP stack and proxy integration for WireGuard, Tor, kill switch,
+profile persistence, tunnel UI, and live WebView2 proxy-authentication
+verification are **not implemented**.
 The design descriptions below are the intended behavior, not claims that those
 protections are already active.
 

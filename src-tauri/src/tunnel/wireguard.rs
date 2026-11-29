@@ -1,0 +1,606 @@
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use boringtun::{
+    noise::{Tunn, TunnResult},
+    x25519::{PublicKey, StaticSecret},
+};
+use tokio::{
+    net::UdpSocket,
+    time::{timeout_at, Instant},
+};
+
+use super::wireguard_config::{IpNetwork, WireGuardConfig};
+
+const MAX_PACKET_BATCH: usize = 256;
+const MAX_PACKET_SIZE: usize = 65_535;
+const HANDSHAKE_ATTEMPTS: usize = 3;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[allow(dead_code)]
+pub(crate) struct WireGuardPeerEngine {
+    tunnel: Tunn,
+    allowed_ips: Vec<IpNetwork>,
+    interface_addresses: Vec<IpNetwork>,
+}
+
+#[allow(dead_code)]
+pub(crate) struct WireGuardPacketBatch {
+    pub(crate) to_network: Vec<Vec<u8>>,
+    pub(crate) to_tunnel: Vec<Vec<u8>>,
+}
+
+#[allow(dead_code)]
+pub(crate) struct WireGuardUdpTransport {
+    socket: UdpSocket,
+    endpoint: SocketAddr,
+    engine: WireGuardPeerEngine,
+}
+
+#[allow(dead_code)]
+impl WireGuardPeerEngine {
+    pub(crate) fn new(
+        config: &WireGuardConfig,
+        peer_index: usize,
+        local_index: u32,
+    ) -> Result<Self, String> {
+        let peer = config
+            .peers
+            .get(peer_index)
+            .ok_or_else(|| "WireGuard peer index is out of range.".to_string())?;
+        let allowed_ips = peer.allowed_ips.clone();
+        let private_key = StaticSecret::from(*config.interface.private_key.expose());
+        let public_key = PublicKey::from(peer.public_key);
+        let preshared_key = peer.preshared_key.as_ref().map(|key| *key.expose());
+        Ok(Self {
+            tunnel: Tunn::new(
+                private_key,
+                public_key,
+                preshared_key,
+                peer.persistent_keepalive,
+                local_index & 0x00ff_ffff,
+                None,
+            ),
+            allowed_ips,
+            interface_addresses: config.interface.addresses.clone(),
+        })
+    }
+
+    pub(crate) fn start_handshake(&mut self, force_resend: bool) -> Result<Vec<u8>, String> {
+        let mut output = [0; 148];
+        match self
+            .tunnel
+            .format_handshake_initiation(&mut output, force_resend)
+        {
+            TunnResult::WriteToNetwork(packet) => Ok(packet.to_vec()),
+            TunnResult::Done => Err("WireGuard did not produce a handshake packet.".to_string()),
+            TunnResult::Err(_) => Err("WireGuard rejected handshake generation.".to_string()),
+            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                Err("WireGuard returned an invalid handshake result.".to_string())
+            }
+        }
+    }
+
+    pub(crate) fn encapsulate(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let (source, destination) = Self::packet_addresses(packet)
+            .ok_or_else(|| "WireGuard requires a valid IPv4 or IPv6 packet.".to_string())?;
+        if !self
+            .interface_addresses
+            .iter()
+            .any(|network| network.address == source)
+        {
+            return Err("WireGuard packet source is outside the configured interface.".to_string());
+        }
+        if !self
+            .allowed_ips
+            .iter()
+            .any(|network| network.contains(destination))
+        {
+            return Err("WireGuard peer does not allow this packet destination.".to_string());
+        }
+        let mut output = vec![0; packet.len().saturating_add(148).max(148)];
+        match self.tunnel.encapsulate(packet, &mut output) {
+            TunnResult::WriteToNetwork(packet) => Ok(Some(packet.to_vec())),
+            TunnResult::Done => Ok(None),
+            TunnResult::Err(_) => Err("WireGuard rejected an IP packet.".to_string()),
+            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                Err("WireGuard returned an invalid encapsulation result.".to_string())
+            }
+        }
+    }
+
+    pub(crate) fn decapsulate(
+        &mut self,
+        source: IpAddr,
+        datagram: &[u8],
+    ) -> Result<WireGuardPacketBatch, String> {
+        let mut batch = WireGuardPacketBatch {
+            to_network: Vec::new(),
+            to_tunnel: Vec::new(),
+        };
+        let mut output = vec![0; MAX_PACKET_SIZE];
+        let mut input = datagram;
+        for _ in 0..MAX_PACKET_BATCH {
+            let result = self.tunnel.decapsulate(Some(source), input, &mut output);
+            input = &[];
+            match result {
+                TunnResult::Done => return Ok(batch),
+                TunnResult::Err(_) => {
+                    return Err("WireGuard rejected an incoming datagram.".to_string())
+                }
+                TunnResult::WriteToNetwork(packet) => batch.to_network.push(packet.to_vec()),
+                TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
+                    let (source, destination) =
+                        Self::packet_addresses(packet).ok_or_else(|| {
+                            "WireGuard peer returned an invalid IPv4 or IPv6 packet.".to_string()
+                        })?;
+                    if !self
+                        .allowed_ips
+                        .iter()
+                        .any(|network| network.contains(source))
+                    {
+                        return Err("WireGuard peer sent a packet outside AllowedIPs.".to_string());
+                    }
+                    if !self
+                        .interface_addresses
+                        .iter()
+                        .any(|network| network.address == destination)
+                    {
+                        return Err(
+                            "WireGuard peer sent a packet outside the interface addresses."
+                                .to_string(),
+                        );
+                    }
+                    batch.to_tunnel.push(packet.to_vec())
+                }
+            }
+        }
+        Err("WireGuard packet processing exceeded its batch limit.".to_string())
+    }
+
+    fn packet_addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+        match packet.first()? >> 4 {
+            4 => {
+                if packet.len() < 20 {
+                    return None;
+                }
+                let header_len = usize::from(packet[0] & 0x0f) * 4;
+                let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+                if header_len < 20 || header_len > total_len || total_len > packet.len() {
+                    return None;
+                }
+                Some((
+                    IpAddr::V4(Ipv4Addr::new(
+                        packet[12], packet[13], packet[14], packet[15],
+                    )),
+                    IpAddr::V4(Ipv4Addr::new(
+                        packet[16], packet[17], packet[18], packet[19],
+                    )),
+                ))
+            }
+            6 => {
+                if packet.len() < 40 {
+                    return None;
+                }
+                let total_len = 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+                if total_len > packet.len() {
+                    return None;
+                }
+                let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?);
+                let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?);
+                Some((IpAddr::V6(source), IpAddr::V6(destination)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn handshake_established(&self) -> bool {
+        self.tunnel.time_since_last_handshake().is_some()
+    }
+
+    pub(crate) fn update_timers(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let mut output = [0; 148];
+        match self.tunnel.update_timers(&mut output) {
+            TunnResult::WriteToNetwork(packet) => Ok(Some(packet.to_vec())),
+            TunnResult::Done => Ok(None),
+            TunnResult::Err(_) => Err("WireGuard timer update failed.".to_string()),
+            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                Err("WireGuard returned an invalid timer result.".to_string())
+            }
+        }
+    }
+
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        let (_, sent, received, _, _) = self.tunnel.stats();
+        (sent as u64, received as u64)
+    }
+}
+
+#[allow(dead_code)]
+impl WireGuardUdpTransport {
+    pub(crate) async fn connect(
+        config: &WireGuardConfig,
+        peer_index: usize,
+        local_index: u32,
+    ) -> io::Result<Self> {
+        let endpoint = config
+            .peers
+            .get(peer_index)
+            .and_then(|peer| peer.endpoint.as_ref())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "WireGuard peer has no configured endpoint",
+                )
+            })?;
+        let endpoint = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "WireGuard endpoint did not resolve to an address",
+                )
+            })?;
+        Self::connect_to(config, peer_index, local_index, endpoint).await
+    }
+
+    async fn connect_to(
+        config: &WireGuardConfig,
+        peer_index: usize,
+        local_index: u32,
+        endpoint: SocketAddr,
+    ) -> io::Result<Self> {
+        if endpoint.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WireGuard endpoint port must be nonzero",
+            ));
+        }
+        let bind_address = if endpoint.is_ipv4() {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([0_u16; 8], 0))
+        };
+        let socket = UdpSocket::bind(bind_address).await?;
+        socket.connect(endpoint).await?;
+        let mut transport = Self {
+            socket,
+            endpoint,
+            engine: WireGuardPeerEngine::new(config, peer_index, local_index)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        };
+        transport.complete_handshake().await?;
+        Ok(transport)
+    }
+
+    async fn complete_handshake(&mut self) -> io::Result<()> {
+        let mut input = vec![0; MAX_PACKET_SIZE];
+        for attempt in 0..HANDSHAKE_ATTEMPTS {
+            let initiation = self
+                .engine
+                .start_handshake(attempt > 0)
+                .map_err(io::Error::other)?;
+            self.send_datagram(&initiation).await?;
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+
+            loop {
+                let received = timeout_at(deadline, self.socket.recv(&mut input)).await;
+                let length = match received {
+                    Ok(result) => result?,
+                    Err(_) => break,
+                };
+                let batch = self
+                    .engine
+                    .decapsulate(self.endpoint.ip(), &input[..length])
+                    .map_err(io::Error::other)?;
+                for packet in &batch.to_network {
+                    self.send_datagram(packet).await?;
+                }
+                if self.engine.handshake_established() {
+                    return Ok(());
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "WireGuard handshake did not complete after three attempts",
+        ))
+    }
+
+    pub(crate) async fn send_ip_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+        if let Some(datagram) = self.engine.encapsulate(packet).map_err(io::Error::other)? {
+            self.send_datagram(&datagram).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn receive_ip_packets(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        let mut input = vec![0; MAX_PACKET_SIZE];
+        let length = self.socket.recv(&mut input).await?;
+        let batch = self
+            .engine
+            .decapsulate(self.endpoint.ip(), &input[..length])
+            .map_err(io::Error::other)?;
+        for packet in &batch.to_network {
+            self.send_datagram(packet).await?;
+        }
+        Ok(batch.to_tunnel)
+    }
+
+    pub(crate) async fn update_timers(&mut self) -> io::Result<()> {
+        if let Some(packet) = self.engine.update_timers().map_err(io::Error::other)? {
+            self.send_datagram(&packet).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        self.engine.stats()
+    }
+
+    async fn send_datagram(&self, packet: &[u8]) -> io::Result<()> {
+        let sent = self.socket.send(packet).await?;
+        if sent != packet.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "WireGuard UDP datagram was not sent in full",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::tunnel::parse_wireguard_config;
+
+    fn config(
+        private: &[u8; 32],
+        peer_public: &[u8; 32],
+        interface_address: &str,
+        allowed_ips: &str,
+    ) -> WireGuardConfig {
+        let config = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = {interface_address}\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = {allowed_ips}\n",
+            STANDARD.encode(private),
+            STANDARD.encode(peer_public),
+        );
+        parse_wireguard_config(&config).expect("parse test config")
+    }
+
+    fn public_key(private: [u8; 32]) -> [u8; 32] {
+        *PublicKey::from(&StaticSecret::from(private)).as_bytes()
+    }
+
+    #[test]
+    fn peers_complete_a_boringtun_handshake_without_network_access() {
+        let first_private = [1; 32];
+        let second_private = [2; 32];
+        let first_config = config(
+            &first_private,
+            &public_key(second_private),
+            "10.0.0.1/32",
+            "0.0.0.0/0",
+        );
+        let second_config = config(
+            &second_private,
+            &public_key(first_private),
+            "10.0.0.2/32",
+            "0.0.0.0/0",
+        );
+        let mut first = WireGuardPeerEngine::new(&first_config, 0, 1).expect("first peer");
+        let mut second = WireGuardPeerEngine::new(&second_config, 0, 2).expect("second peer");
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+        let initiation = first.start_handshake(false).expect("handshake initiation");
+        let response = second
+            .decapsulate(loopback, &initiation)
+            .expect("server handles initiation")
+            .to_network
+            .into_iter()
+            .next()
+            .expect("server response");
+        first
+            .decapsulate(loopback, &response)
+            .expect("client handles response");
+
+        assert!(first.handshake_established());
+        let packet = [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ];
+        let encrypted = first
+            .encapsulate(&packet)
+            .expect("encapsulate IP packet")
+            .expect("encrypted packet");
+        let received = second
+            .decapsulate(loopback, &encrypted)
+            .expect("server decrypts packet");
+
+        assert_eq!(received.to_tunnel, vec![packet.to_vec()]);
+    }
+
+    #[test]
+    fn invalid_peer_index_is_rejected() {
+        let private = [1; 32];
+        let config = config(&private, &public_key([2; 32]), "10.0.0.1/32", "0.0.0.0/0");
+
+        let error = match WireGuardPeerEngine::new(&config, 1, 1) {
+            Ok(_) => panic!("invalid peer index was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("out of range"));
+    }
+
+    #[test]
+    fn udp_transport_requires_an_endpoint_from_the_imported_peer_config() {
+        let private = [1; 32];
+        let config = config(&private, &public_key([2; 32]), "10.0.0.1/32", "0.0.0.0/0");
+        let result = tauri::async_runtime::block_on(WireGuardUdpTransport::connect(&config, 0, 1));
+
+        match result {
+            Ok(_) => panic!("transport connected without a configured peer endpoint"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
+        }
+    }
+
+    #[test]
+    fn outbound_packets_must_match_interface_and_peer_allowed_ips() {
+        let private = [1; 32];
+        let config = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.0.0.1/32\n\
+             [Peer]\nPublicKey = {}\nAllowedIPs = 192.0.2.0/24\n",
+            STANDARD.encode(private),
+            STANDARD.encode(public_key([2; 32])),
+        );
+        let config = parse_wireguard_config(&config).expect("parse test config");
+        let mut engine = WireGuardPeerEngine::new(&config, 0, 1).expect("peer engine");
+        let packet = [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ];
+
+        assert!(engine
+            .encapsulate(&packet)
+            .unwrap_err()
+            .contains("destination"));
+
+        let spoofed_source = [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 9, 192, 0, 2, 1,
+        ];
+        assert!(engine
+            .encapsulate(&spoofed_source)
+            .unwrap_err()
+            .contains("source"));
+    }
+
+    #[test]
+    fn udp_transport_handshakes_and_carries_an_encrypted_ip_packet() {
+        tauri::async_runtime::block_on(async {
+            let first_private = [1; 32];
+            let second_private = [2; 32];
+            let first_config = config(
+                &first_private,
+                &public_key(second_private),
+                "10.0.0.1/32",
+                "0.0.0.0/0",
+            );
+            let second_config = config(
+                &second_private,
+                &public_key(first_private),
+                "10.0.0.2/32",
+                "10.0.0.1/32",
+            );
+            let mut server_engine =
+                WireGuardPeerEngine::new(&second_config, 0, 2).expect("server peer");
+            let server = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind local WireGuard peer");
+            let endpoint = server.local_addr().expect("server endpoint");
+            let server_task = tauri::async_runtime::spawn(async move {
+                let mut input = vec![0; MAX_PACKET_SIZE];
+                let (length, source) = server.recv_from(&mut input).await?;
+                let batch = server_engine
+                    .decapsulate(source.ip(), &input[..length])
+                    .map_err(io::Error::other)?;
+                for response in batch.to_network {
+                    server.send_to(&response, source).await?;
+                }
+
+                for _ in 0..8 {
+                    let (length, source) = server.recv_from(&mut input).await?;
+                    let batch = server_engine
+                        .decapsulate(source.ip(), &input[..length])
+                        .map_err(io::Error::other)?;
+                    if !batch.to_tunnel.is_empty() {
+                        return Ok(batch.to_tunnel);
+                    }
+                    for response in batch.to_network {
+                        server.send_to(&response, source).await?;
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no inner IP packet reached the server",
+                ))
+            });
+
+            let mut client = timeout(
+                Duration::from_secs(3),
+                WireGuardUdpTransport::connect_to(&first_config, 0, 1, endpoint),
+            )
+            .await
+            .expect("UDP handshake timed out")
+            .expect("UDP handshake succeeded");
+            let packet = [
+                0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+            ];
+            client
+                .send_ip_packet(&packet)
+                .await
+                .expect("send encrypted IP packet");
+            let received = timeout(Duration::from_secs(3), server_task)
+                .await
+                .expect("server packet receive timed out")
+                .expect("server task completed")
+                .expect("server packet decrypted");
+
+            assert_eq!(received, vec![packet.to_vec()]);
+        });
+    }
+
+    #[test]
+    fn incoming_packets_outside_peer_allowed_ips_are_rejected() {
+        let first_private = [1; 32];
+        let second_private = [2; 32];
+        let first_config = config(
+            &first_private,
+            &public_key(second_private),
+            "10.0.0.9/24",
+            "0.0.0.0/0",
+        );
+        let second_config = config(
+            &second_private,
+            &public_key(first_private),
+            "10.0.0.2/32",
+            "10.0.0.1/32",
+        );
+        let mut first = WireGuardPeerEngine::new(&first_config, 0, 1).expect("first peer");
+        let mut second = WireGuardPeerEngine::new(&second_config, 0, 2).expect("second peer");
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let initiation = first.start_handshake(false).expect("handshake initiation");
+        let response = second
+            .decapsulate(loopback, &initiation)
+            .expect("server handles initiation")
+            .to_network
+            .into_iter()
+            .next()
+            .expect("server response");
+        first
+            .decapsulate(loopback, &response)
+            .expect("client handles response");
+
+        let packet = [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 9, 10, 0, 0, 2,
+        ];
+        let encrypted = first
+            .encapsulate(&packet)
+            .expect("client permits its configured interface source")
+            .expect("encrypted packet");
+
+        let error = match second.decapsulate(loopback, &encrypted) {
+            Ok(_) => panic!("peer accepted a source outside AllowedIPs"),
+            Err(error) => error,
+        };
+        assert!(error.contains("AllowedIPs"));
+    }
+}

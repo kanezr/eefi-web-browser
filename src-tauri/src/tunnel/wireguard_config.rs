@@ -117,8 +117,7 @@ impl IpNetwork {
         Ok(Self { address, prefix })
     }
 
-    #[allow(dead_code)]
-    fn contains(&self, address: IpAddr) -> bool {
+    pub(crate) fn contains(&self, address: IpAddr) -> bool {
         let (network, address, bits) = match (self.address, address) {
             (IpAddr::V4(network), IpAddr::V4(address)) => {
                 (u32::from(network) as u128, u32::from(address) as u128, 32)
