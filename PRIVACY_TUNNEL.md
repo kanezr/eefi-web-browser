@@ -12,16 +12,17 @@ end-to-end local-peer test covers TCP data in both directions. WireGuard
 resolves page hostnames using A and AAAA queries over TCP to the DNS servers
 from the imported configuration, through the WireGuard stack. The resolver
 address and returned destination must both be covered by connected peers'
-AllowedIPs; failures do not fall back to the system resolver. There is not yet
-a profile manager or tunnel UI.
+AllowedIPs; failures do not fall back to the system resolver. The toolbar
+shows tunnel state and the Settings page can validate and connect a pasted
+configuration; successful connections clear it from the UI.
 
 The current UDP transport resolves the configured peer endpoint through the
 OS resolver before its handshake when that endpoint is a hostname;
 this endpoint-resolution lookup is outside the tunnel.
 
 Tor, persisted/encrypted profiles, configurable kill-switch and reconnect
-settings, tunneled DNS, leak protection, tunnel UI, and live WebView2
-proxy-authentication verification are **not implemented**.
+settings, leak protection, and live WebView2 proxy-authentication verification
+are **not implemented**.
 The design descriptions below are the intended behavior, not claims that those
 protections are already active.
 
@@ -139,10 +140,10 @@ proxy's local bind, authentication rejection, CONNECT forwarding, and HTTP
 request rewriting are covered by unit tests. The WebView2 authentication
 callback has not yet been live-tested in this environment.
 
-Stage A remains incomplete: profiles are not persisted, there is no tunnel UI,
-and WebView2 proxy authentication has not been live-tested. The backend tests
-use an in-process peer; no real provider endpoint has been tested. Do not claim
-production-ready WireGuard, Tor, or complete leak protection.
+Stage A remains incomplete: profiles are not persisted, and WebView2 proxy
+authentication has not been live-tested. The backend tests use an in-process
+peer; no real provider endpoint has been tested. Do not claim production-ready
+WireGuard, Tor, or complete leak protection.
 
 ## Known platform and security limits
 

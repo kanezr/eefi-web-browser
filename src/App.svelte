@@ -69,6 +69,12 @@
     latestVersion: string | null;
     updateAvailable: boolean;
   };
+  type TunnelStatus = {
+    mode: "off" | "connecting" | "wireguard" | "error" | string;
+    connected: boolean;
+    bytesSent: number;
+    bytesReceived: number;
+  };
 
   let tabs: Tab[] = $state([]);
   let tabGroups: TabGroup[] = $state([]);
@@ -95,6 +101,13 @@
   let currentSiteAllowed = $state(false);
   let blockedCount = $state(0);
   let filterListError = $state<string | null>(null);
+  let tunnelStatus = $state<TunnelStatus>({
+    mode: "off",
+    connected: false,
+    bytesSent: 0,
+    bytesReceived: 0,
+  });
+  let tunnelStatusRevision = 0;
   let onekoSettings = $state<OnekoSettings>({
     enabled: false,
     speed: "normal",
@@ -197,6 +210,16 @@
       filterListError = status.filterListError;
     } catch (error) {
       if (isCurrentRequest()) showError(error);
+    }
+  }
+
+  async function refreshTunnelStatus() {
+    const revision = ++tunnelStatusRevision;
+    try {
+      const status = await invoke<TunnelStatus>("tunnel_status");
+      if (revision === tunnelStatusRevision) tunnelStatus = status;
+    } catch (error) {
+      if (revision === tunnelStatusRevision) showError(error);
     }
   }
 
@@ -831,7 +854,9 @@
     let unlistenUrlChanged: (() => void) | undefined;
     let unlistenDownloadSavePrompt: (() => void) | undefined;
     let unlistenOneko: (() => void) | undefined;
+    let unlistenTunnelStatus: (() => void) | undefined;
     let observer: ResizeObserver | undefined;
+    let tunnelStatusTimer: number | undefined;
     let disposed = false;
 
     void (async () => {
@@ -933,6 +958,17 @@
           }
           onekoSettings = { ...payload, hideOnSite: onekoSettings.hideOnSite };
         });
+        unlistenTunnelStatus = await listen<TunnelStatus>(
+          "tunnel-state-changed",
+          ({ payload }) => {
+            tunnelStatusRevision += 1;
+            tunnelStatus = payload;
+          },
+        );
+        tunnelStatusTimer = window.setInterval(() => {
+          if (tunnelStatus.mode === "off" || tunnelStatus.mode === "error") return;
+          void refreshTunnelStatus();
+        }, 1500);
         if (disposed) {
           unlistenNavigation();
           unlistenTitle();
@@ -943,6 +979,7 @@
           unlistenUrlChanged();
           unlistenDownloadSavePrompt();
           unlistenOneko();
+          unlistenTunnelStatus();
           return;
         }
         const bootstrap = await loadBrowserBootstrap(invoke);
@@ -960,6 +997,7 @@
           refreshOnekoSettings(address),
           refreshBookmarkBar(),
           refreshBookmarkStatus(),
+          refreshTunnelStatus(),
         ]);
         await resizeContent();
         focusAddress();
@@ -1003,6 +1041,16 @@
       } else if (modifier && event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
         event.preventDefault();
         void toggleOneko();
+      } else if (
+        modifier &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "v" &&
+        !(event.target instanceof HTMLElement &&
+          (event.target.isContentEditable || event.target.matches("input, textarea, select")))
+      ) {
+        event.preventDefault();
+        void openManager("settings");
       } else if (modifier && event.key.toLowerCase() === "j") {
         event.preventDefault();
         void openManager("downloads");
@@ -1044,6 +1092,8 @@
       unlistenUrlChanged?.();
       unlistenDownloadSavePrompt?.();
       unlistenOneko?.();
+      unlistenTunnelStatus?.();
+      if (tunnelStatusTimer !== undefined) window.clearInterval(tunnelStatusTimer);
       observer?.disconnect();
       window.removeEventListener("keydown", onKeydown);
       if (findTimer !== undefined) window.clearTimeout(findTimer);
@@ -1147,6 +1197,15 @@
       <span class:secure={isSecure} class="security-indicator" aria-label={isSecure ? "Secure connection" : "Connection not secure"}>
         {isSecure ? "▣" : "ⓘ"}
       </span>
+      {#if tunnelStatus.mode !== "off"}
+        <span
+          class="tunnel-security-indicator"
+          class:tunnel-error={tunnelStatus.mode === "error"}
+          class:tunnel-connecting={tunnelStatus.mode === "connecting"}
+          aria-label={`Browser tunnel ${tunnelStatus.mode}`}
+          title={`Browser tunnel (this browser only): ${tunnelStatus.mode}`}
+        >⇄</span>
+      {/if}
       <input
         bind:this={addressInput}
         bind:value={address}
@@ -1181,6 +1240,16 @@
     <button class="icon-button library-action" aria-label="History" title="History" onclick={() => void openManager("history")}>◷</button>
     <button class="icon-button library-action" aria-label="Downloads" title="Downloads" onclick={() => void openManager("downloads")}>↓</button>
     <button class="icon-button library-action" aria-label="Privacy settings" title="Privacy settings" onclick={() => void openManager("privacy")}>⚙</button>
+    <button
+      class:tunnel-connected={tunnelStatus.connected}
+      class:tunnel-error={tunnelStatus.mode === "error"}
+      class:tunnel-connecting={tunnelStatus.mode === "connecting"}
+      class="icon-button library-action tunnel-button"
+      aria-label={`Browser tunnel (this browser only): ${tunnelStatus.mode}`}
+      aria-pressed={tunnelStatus.mode !== "off"}
+      title={`Browser tunnel (this browser only): ${tunnelStatus.mode} · Ctrl+Shift+V`}
+      onclick={() => void openManager("settings")}
+    >⇄</button>
     <button
       class:oneko-on={onekoSettings.enabled}
       class="icon-button library-action oneko-button"

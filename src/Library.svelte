@@ -78,6 +78,23 @@
     latestVersion: string | null;
     updateAvailable: boolean;
   };
+  type TunnelStatus = {
+    mode: string;
+    connected: boolean;
+    bytesSent: number;
+    bytesReceived: number;
+  };
+  type WireGuardConfigPreview = {
+    privateKeyValid: boolean;
+    addressCount: number;
+    dnsServers: string[];
+    mtu: number | null;
+    peers: {
+      endpoint: string | null;
+      allowedIpCount: number;
+      persistentKeepalive: number | null;
+    }[];
+  };
 
   type Props = {
     view: View;
@@ -177,6 +194,17 @@
   let checkingForUpdates = $state(false);
   let updaterStatus = $state("");
   let appVersion = $state("");
+  let wireguardConfig = $state("");
+  let wireguardPreview = $state<WireGuardConfigPreview | null>(null);
+  let tunnelStatus = $state<TunnelStatus>({
+    mode: "off",
+    connected: false,
+    bytesSent: 0,
+    bytesReceived: 0,
+  });
+  let tunnelBusy = $state(false);
+  let tunnelMessage = $state("");
+  let tunnelError = $state("");
 
   const isHttpUrl = (value: string) => /^https?:\/\//i.test(value);
   const dangerousExtensions = new Set([
@@ -269,6 +297,64 @@
     } finally {
       updaterSettingsLoading = false;
     }
+  }
+
+  async function loadTunnelStatus() {
+    try {
+      tunnelStatus = await invoke<TunnelStatus>("tunnel_status");
+    } catch (reason) {
+      tunnelError = reason instanceof Error ? reason.message : String(reason);
+    }
+  }
+
+  async function connectWireGuard() {
+    if (!wireguardConfig.trim() || tunnelBusy) return;
+    tunnelBusy = true;
+    tunnelMessage = "";
+    tunnelError = "";
+    wireguardPreview = null;
+    try {
+      wireguardPreview = await invoke<WireGuardConfigPreview>(
+        "tunnel_wireguard_config_validate",
+        { config: wireguardConfig },
+      );
+      tunnelStatus = await invoke<TunnelStatus>("tunnel_wireguard_connect", {
+        config: wireguardConfig,
+      });
+      wireguardConfig = "";
+      wireguardPreview = null;
+      tunnelMessage = "WireGuard connected. This browser's page traffic is routed through the tunnel.";
+    } catch (reason) {
+      tunnelError = reason instanceof Error ? reason.message : String(reason);
+      try {
+        tunnelStatus = await invoke<TunnelStatus>("tunnel_status");
+      } catch (statusError) {
+        tunnelError += `; status unavailable: ${String(statusError)}`;
+      }
+    } finally {
+      tunnelBusy = false;
+    }
+  }
+
+  async function disconnectTunnel() {
+    if (tunnelBusy) return;
+    tunnelBusy = true;
+    tunnelMessage = "";
+    tunnelError = "";
+    try {
+      tunnelStatus = await invoke<TunnelStatus>("tunnel_disconnect");
+      tunnelMessage = "Browser tunnel disconnected.";
+    } catch (reason) {
+      tunnelError = reason instanceof Error ? reason.message : String(reason);
+    } finally {
+      tunnelBusy = false;
+    }
+  }
+
+  function formatTunnelBytes(bytes: number) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
   async function loadOnekoSettings() {
@@ -461,7 +547,12 @@
     if (view === "downloads") await loadDownloads();
     if (view === "privacy") await loadPrivacy();
     if (view === "settings") {
-      await Promise.all([loadTabSleepSettings(), loadUpdaterSettings(), loadOnekoSettings()]);
+      await Promise.all([
+        loadTabSleepSettings(),
+        loadUpdaterSettings(),
+        loadOnekoSettings(),
+        loadTunnelStatus(),
+      ]);
     }
     if (view === "extensions") await loadUserScripts();
   }
@@ -655,6 +746,17 @@
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenTunnel: (() => void) | undefined;
+    const tunnelStatusTimer = window.setInterval(() => {
+      if (
+        view === "settings" &&
+        tunnelStatus.mode !== "off" &&
+        tunnelStatus.mode !== "error" &&
+        !tunnelBusy
+      ) {
+        void loadTunnelStatus();
+      }
+    }, 1500);
     void listen("browser:downloads-updated", () => {
       if (view === "downloads") void loadDownloads();
     }).then((stop) => {
@@ -669,10 +771,18 @@
       if (disposed) stop();
       else unlistenProgress = stop;
     });
+    void listen<TunnelStatus>("tunnel-state-changed", ({ payload }) => {
+      tunnelStatus = payload;
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlistenTunnel = stop;
+    });
     return () => {
       disposed = true;
       unlisten?.();
       unlistenProgress?.();
+      unlistenTunnel?.();
+      window.clearInterval(tunnelStatusTimer);
     };
   });
 
@@ -1335,6 +1445,65 @@
     </div>
   {:else if view === "settings"}
     <section class="privacy-settings" aria-label="Browser settings">
+      <article class="privacy-card tunnel-settings-card">
+        <h2>Browser tunnel (this browser only)</h2>
+        <p>
+          Status: <strong>{tunnelStatus.connected ? "Connected · WireGuard" : tunnelStatus.mode}</strong>
+          {#if tunnelStatus.mode === "connecting"} — page traffic is blocked while connecting.{/if}
+        </p>
+        <p>
+          Sent {formatTunnelBytes(tunnelStatus.bytesSent)} · Received {formatTunnelBytes(tunnelStatus.bytesReceived)}
+        </p>
+        <label for="wireguard-config"><strong>WireGuard configuration</strong></label>
+        <textarea
+          id="wireguard-config"
+          bind:value={wireguardConfig}
+          oninput={() => {
+            wireguardPreview = null;
+            tunnelMessage = "";
+          }}
+          rows="9"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="[Interface]&#10;PrivateKey = …&#10;Address = …&#10;DNS = …&#10;&#10;[Peer]&#10;PublicKey = …&#10;Endpoint = …&#10;AllowedIPs = …"
+          aria-label="Paste a WireGuard configuration"
+        ></textarea>
+        <div class="tunnel-actions">
+          <button
+            class="primary-button"
+            disabled={tunnelBusy || !wireguardConfig.trim()}
+            onclick={() => void connectWireGuard()}
+          >{tunnelBusy ? "Connecting…" : "Validate and connect"}</button>
+          <button
+            class="secondary-button"
+            disabled={tunnelBusy || tunnelStatus.mode === "off"}
+            onclick={() => void disconnectTunnel()}
+          >Disconnect</button>
+          <button
+            class="secondary-button"
+            disabled={!wireguardConfig && !wireguardPreview}
+            onclick={() => {
+              wireguardConfig = "";
+              wireguardPreview = null;
+            }}
+          >Clear config</button>
+        </div>
+        {#if wireguardPreview}
+          <div class="tunnel-preview" aria-live="polite">
+            <strong>Configuration validated</strong>
+            <span>{wireguardPreview.addressCount} interface address(es) · {wireguardPreview.peers.length} peer(s)</span>
+            <span>DNS: {wireguardPreview.dnsServers.length ? wireguardPreview.dnsServers.join(", ") : "not configured"}</span>
+          </div>
+        {/if}
+        {#if tunnelMessage}<p class="tunnel-message" role="status">{tunnelMessage}</p>{/if}
+        {#if tunnelError}<p class="tunnel-error-message" role="alert">{tunnelError}</p>{/if}
+        <p>
+          Paste an imported .conf file here. The configuration is kept in memory only and cleared after a successful
+          connection; saved encrypted profiles are not implemented yet. Hostname lookups use the configured DNS
+          servers through WireGuard, but resolving a hostname-based VPN endpoint during connection still uses the
+          system resolver. Tor mode is not available yet.
+        </p>
+      </article>
       <article class="privacy-card oneko-settings-card">
         <h2>Oneko cat</h2>
         <label class="privacy-toggle">
@@ -1644,6 +1813,17 @@
   .download-row .result-copy { gap: 6px; }
   .privacy-settings { max-width: 720px; }
   .privacy-card { padding: 18px; border: 1px solid #dfe4ec; border-radius: 12px; background: #fff; }
+  .tunnel-settings-card { display: grid; gap: 11px; }
+  .tunnel-settings-card h2 { margin: 0; font-size: 15px; }
+  .tunnel-settings-card > p { margin: 0; }
+  .tunnel-settings-card > label { color: #4a5261; font-size: 12px; }
+  .tunnel-settings-card textarea { width: 100%; padding: 10px; resize: vertical; color: #242937; background: #fff; border: 1px solid #dce0e8; border-radius: 8px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+  .tunnel-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tunnel-actions button:disabled { opacity: .55; cursor: default; }
+  .tunnel-actions .secondary-button { color: #3b4250; }
+  .tunnel-preview { display: grid; gap: 4px; padding: 10px; color: #315d49; background: #edf8f1; border-radius: 8px; font-size: 12px; }
+  .tunnel-message { color: #315d49 !important; }
+  .tunnel-error-message { color: #a13542 !important; }
   .performance-card { display: grid; justify-items: start; gap: 10px; }
   .performance-card h2 { margin: 0; font-size: 15px; }
   .performance-card p { margin: 0; }
