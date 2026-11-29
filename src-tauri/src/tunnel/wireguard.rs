@@ -38,6 +38,7 @@ pub(crate) struct WireGuardPacketBatch {
 pub(crate) struct WireGuardUdpTransport {
     socket: UdpSocket,
     endpoint: SocketAddr,
+    peer_index: usize,
     engine: WireGuardPeerEngine,
 }
 
@@ -162,7 +163,7 @@ impl WireGuardPeerEngine {
         Err("WireGuard packet processing exceeded its batch limit.".to_string())
     }
 
-    fn packet_addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    pub(crate) fn packet_addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
         match packet.first()? >> 4 {
             4 => {
                 if packet.len() < 20 {
@@ -271,6 +272,7 @@ impl WireGuardUdpTransport {
         let mut transport = Self {
             socket,
             endpoint,
+            peer_index,
             engine: WireGuardPeerEngine::new(config, peer_index, local_index)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
         };
@@ -317,6 +319,10 @@ impl WireGuardUdpTransport {
             self.send_datagram(&datagram).await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn peer_index(&self) -> usize {
+        self.peer_index
     }
 
     pub(crate) async fn receive_ip_packets(&mut self) -> io::Result<Vec<Vec<u8>>> {
@@ -420,7 +426,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::tunnel::parse_wireguard_config;
+    use crate::tunnel::{parse_wireguard_config, wireguard_stack::WireGuardIpStack};
 
     fn config(
         private: &[u8; 32],
@@ -719,6 +725,83 @@ mod tests {
             pump.await
                 .expect("packet pump completed")
                 .expect("packet pump stopped cleanly");
+        });
+    }
+
+    #[test]
+    fn smoltcp_tcp_syn_is_encrypted_and_sent_to_the_allowed_wireguard_peer() {
+        tauri::async_runtime::block_on(async {
+            let client_private = [1; 32];
+            let server_private = [2; 32];
+            let client_config = config(
+                &client_private,
+                &public_key(server_private),
+                "10.0.0.1/32",
+                "10.0.0.2/32",
+            );
+            let server_config = config(
+                &server_private,
+                &public_key(client_private),
+                "10.0.0.2/32",
+                "10.0.0.1/32",
+            );
+            let server = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind local WireGuard peer");
+            let endpoint = server.local_addr().expect("server endpoint");
+            let server_task = tauri::async_runtime::spawn(async move {
+                let mut engine =
+                    WireGuardPeerEngine::new(&server_config, 0, 2).expect("server peer");
+                let mut input = vec![0; MAX_PACKET_SIZE];
+                let (length, source) = server.recv_from(&mut input).await?;
+                let initiation = engine
+                    .decapsulate(source.ip(), &input[..length])
+                    .map_err(io::Error::other)?;
+                for response in initiation.to_network {
+                    server.send_to(&response, source).await?;
+                }
+
+                for _ in 0..8 {
+                    let (length, source) = server.recv_from(&mut input).await?;
+                    let batch = engine
+                        .decapsulate(source.ip(), &input[..length])
+                        .map_err(io::Error::other)?;
+                    if let Some(packet) = batch.to_tunnel.into_iter().next() {
+                        return Ok::<_, io::Error>(packet);
+                    }
+                    for response in batch.to_network {
+                        server.send_to(&response, source).await?;
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no TCP packet reached the WireGuard peer",
+                ))
+            });
+
+            let mut transport = timeout(
+                Duration::from_secs(3),
+                WireGuardUdpTransport::connect_to(&client_config, 0, 1, endpoint),
+            )
+            .await
+            .expect("UDP handshake timed out")
+            .expect("UDP handshake succeeded");
+            let mut stack = WireGuardIpStack::new(&client_config).expect("create smoltcp stack");
+            stack
+                .connect_tcp("10.0.0.2:443".parse().unwrap(), 40_000)
+                .expect("open smoltcp TCP socket");
+            stack
+                .flush_transmit(&mut transport, smoltcp::time::Instant::from_millis(1))
+                .await
+                .expect("send smoltcp packet through WireGuard");
+
+            let packet = timeout(Duration::from_secs(3), server_task)
+                .await
+                .expect("WireGuard peer receive timed out")
+                .expect("server task completed")
+                .expect("peer decrypted TCP packet");
+            assert_eq!(&packet[16..20], &[10, 0, 0, 2]);
+            assert_eq!(packet[33] & 0x02, 0x02, "packet must be a TCP SYN");
         });
     }
 

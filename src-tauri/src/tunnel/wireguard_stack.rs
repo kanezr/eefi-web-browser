@@ -12,6 +12,7 @@ use smoltcp::{
 };
 
 use super::{
+    wireguard::{WireGuardPeerEngine, WireGuardUdpTransport},
     wireguard_config::{IpNetwork, WireGuardConfig, WireGuardRoutingTable},
     wireguard_device::WireGuardIpDevice,
 };
@@ -248,6 +249,36 @@ impl WireGuardIpStack {
             packets.push(packet);
         }
         Ok(packets)
+    }
+
+    pub(crate) async fn flush_transmit(
+        &mut self,
+        transport: &mut WireGuardUdpTransport,
+        timestamp: Instant,
+    ) -> io::Result<()> {
+        for packet in self.poll(timestamp)? {
+            let (_, destination) =
+                WireGuardPeerEngine::packet_addresses(&packet).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "smoltcp generated an invalid IP packet",
+                    )
+                })?;
+            let peer_index = self.peer_index_for_address(destination).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NetworkUnreachable,
+                    "smoltcp packet destination has no AllowedIPs route",
+                )
+            })?;
+            if peer_index != transport.peer_index() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NetworkUnreachable,
+                    "smoltcp packet route does not match the active WireGuard peer",
+                ));
+            }
+            transport.send_ip_packet(&packet).await?;
+        }
+        Ok(())
     }
 }
 
