@@ -13,15 +13,15 @@ transport. A bounded smoltcp IP device adapter and userspace IP/TCP stack now
 configure interface addresses and routes, select peers by AllowedIPs, and
 create TCP sockets whose emitted packets are checked against AllowedIPs and
 encrypted through the matching peer's UDP transport. The async UDP packet pump
-is also tested bidirectionally against an in-process WireGuard peer. Decrypted
-packets are not yet reinjected into smoltcp, and the stack is not connected to
-the proxy or a TCP stream bridge.
+is tested bidirectionally against an in-process WireGuard peer, and a one-shot
+smoltcp/WireGuard exchange completes a TCP handshake. A long-running session
+driver and the proxy TCP stream bridge are not implemented.
 The current UDP transport resolves the configured peer endpoint through the
 OS resolver before its handshake when that endpoint is a hostname;
 browser-page DNS is not yet routed through this transport.
 
-The BoringTun-to-smoltcp packet pump and proxy integration for WireGuard, Tor,
-kill switch, profile persistence, tunnel UI, and live WebView2
+The long-running BoringTun-to-smoltcp session driver and proxy integration for
+WireGuard, Tor, kill switch, profile persistence, tunnel UI, and live WebView2
 proxy-authentication verification are **not implemented**.
 The design descriptions below are the intended behavior, not claims that those
 protections are already active.

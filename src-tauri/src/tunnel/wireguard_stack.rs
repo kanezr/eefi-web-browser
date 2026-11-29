@@ -280,6 +280,17 @@ impl WireGuardIpStack {
         }
         Ok(())
     }
+
+    pub(crate) async fn receive_and_flush(
+        &mut self,
+        transport: &mut WireGuardUdpTransport,
+        timestamp: Instant,
+    ) -> io::Result<()> {
+        for packet in transport.receive_ip_packets().await? {
+            self.inject(packet)?;
+        }
+        self.flush_transmit(transport, timestamp).await
+    }
 }
 
 fn is_unicast_address(address: IpAddr) -> bool {

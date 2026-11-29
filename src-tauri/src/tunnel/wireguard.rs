@@ -447,6 +447,56 @@ mod tests {
         *PublicKey::from(&StaticSecret::from(private)).as_bytes()
     }
 
+    fn checksum(bytes: &[u8]) -> u16 {
+        let mut sum = bytes.chunks_exact(2).fold(0_u32, |sum, word| {
+            sum + u32::from(u16::from_be_bytes([word[0], word[1]]))
+        });
+        if let Some(byte) = bytes.chunks_exact(2).remainder().first() {
+            sum += u32::from(*byte) << 8;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn tcp_ipv4_packet(
+        source: [u8; 4],
+        destination: [u8; 4],
+        source_port: u16,
+        destination_port: u16,
+        sequence: u32,
+        acknowledgment: u32,
+        flags: u8,
+    ) -> Vec<u8> {
+        let mut packet = vec![0; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..28].copy_from_slice(&sequence.to_be_bytes());
+        packet[28..32].copy_from_slice(&acknowledgment.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = flags;
+        packet[34..36].copy_from_slice(&64240_u16.to_be_bytes());
+
+        let mut pseudo_header = Vec::with_capacity(32);
+        pseudo_header.extend_from_slice(&source);
+        pseudo_header.extend_from_slice(&destination);
+        pseudo_header.extend_from_slice(&[0, 6]);
+        pseudo_header.extend_from_slice(&20_u16.to_be_bytes());
+        pseudo_header.extend_from_slice(&packet[20..]);
+        packet[36..38].copy_from_slice(&checksum(&pseudo_header).to_be_bytes());
+
+        let header_checksum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+        packet
+    }
+
     #[test]
     fn peers_complete_a_boringtun_handshake_without_network_access() {
         let first_private = [1; 32];
@@ -729,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn smoltcp_tcp_syn_is_encrypted_and_sent_to_the_allowed_wireguard_peer() {
+    fn tcp_handshake_round_trips_through_smoltcp_and_wireguard() {
         tauri::async_runtime::block_on(async {
             let client_private = [1; 32];
             let server_private = [2; 32];
@@ -761,13 +811,36 @@ mod tests {
                     server.send_to(&response, source).await?;
                 }
 
+                let mut syn = None;
                 for _ in 0..8 {
                     let (length, source) = server.recv_from(&mut input).await?;
                     let batch = engine
                         .decapsulate(source.ip(), &input[..length])
                         .map_err(io::Error::other)?;
                     if let Some(packet) = batch.to_tunnel.into_iter().next() {
-                        return Ok::<_, io::Error>(packet);
+                        if packet[33] & 0x02 != 0 {
+                            let client_sequence =
+                                u32::from_be_bytes(packet[24..28].try_into().unwrap());
+                            let acknowledgment = tcp_ipv4_packet(
+                                [10, 0, 0, 2],
+                                [10, 0, 0, 1],
+                                443,
+                                40_000,
+                                100,
+                                client_sequence.wrapping_add(1),
+                                0x12,
+                            );
+                            let response = engine
+                                .encapsulate(&acknowledgment)
+                                .map_err(io::Error::other)?
+                                .ok_or_else(|| {
+                                    io::Error::other("WireGuard SYN-ACK was not encrypted")
+                                })?;
+                            server.send_to(&response, source).await?;
+                            syn = Some(packet);
+                        } else if packet[33] & 0x10 != 0 && syn.is_some() {
+                            return Ok::<_, io::Error>((syn.expect("SYN was recorded"), packet));
+                        }
                     }
                     for response in batch.to_network {
                         server.send_to(&response, source).await?;
@@ -787,21 +860,33 @@ mod tests {
             .expect("UDP handshake timed out")
             .expect("UDP handshake succeeded");
             let mut stack = WireGuardIpStack::new(&client_config).expect("create smoltcp stack");
-            stack
+            let handle = stack
                 .connect_tcp("10.0.0.2:443".parse().unwrap(), 40_000)
                 .expect("open smoltcp TCP socket");
             stack
                 .flush_transmit(&mut transport, smoltcp::time::Instant::from_millis(1))
                 .await
                 .expect("send smoltcp packet through WireGuard");
+            timeout(
+                Duration::from_secs(3),
+                stack.receive_and_flush(&mut transport, smoltcp::time::Instant::from_millis(2)),
+            )
+            .await
+            .expect("smoltcp SYN-ACK receive timed out")
+            .expect("smoltcp accepted SYN-ACK and sent ACK");
+            assert_eq!(
+                stack.tcp_state(handle),
+                smoltcp::socket::tcp::State::Established
+            );
 
-            let packet = timeout(Duration::from_secs(3), server_task)
+            let (syn, acknowledgment) = timeout(Duration::from_secs(3), server_task)
                 .await
                 .expect("WireGuard peer receive timed out")
                 .expect("server task completed")
-                .expect("peer decrypted TCP packet");
-            assert_eq!(&packet[16..20], &[10, 0, 0, 2]);
-            assert_eq!(packet[33] & 0x02, 0x02, "packet must be a TCP SYN");
+                .expect("peer decrypted TCP handshake packets");
+            assert_eq!(&syn[16..20], &[10, 0, 0, 2]);
+            assert_eq!(syn[33] & 0x02, 0x02, "packet must be a TCP SYN");
+            assert_ne!(acknowledgment[33] & 0x10, 0, "packet must acknowledge");
         });
     }
 
