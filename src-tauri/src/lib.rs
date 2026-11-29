@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tauri::{Manager, WebviewUrl, WindowEvent};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub fn run() {
     let app = tauri::Builder::default()
@@ -33,6 +33,17 @@ pub fn run() {
         .setup(|app| {
             let tunnel_runtime = tauri::async_runtime::block_on(tunnel::TunnelRuntime::start())?;
             app.manage(tunnel_runtime);
+            let proxy_url = app
+                .state::<tunnel::TunnelRuntime>()
+                .proxy_url()
+                .map_err(std::io::Error::other)?;
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Eefi Browser")
+                    .inner_size(1180.0, 780.0)
+                    .min_inner_size(760.0, 540.0)
+                    .proxy_url(proxy_url)
+                    .build()?;
             let adblock_service = adblock::AdblockService::new();
             let adblock_directory = app.path().app_data_dir()?.join("adblock");
             app.manage(adblock_service.clone());
@@ -44,12 +55,11 @@ pub fn run() {
             std::fs::create_dir_all(&download_directory)?;
             app.manage(storage::DownloadLocation::new(download_directory));
             app.manage(storage::DownloadRuntime::default());
-            let window = app
-                .get_window("main")
-                .ok_or("main browser window is missing")?;
             let main_webview = app
                 .get_webview("main")
                 .ok_or("main browser webview is missing")?;
+            tabs::attach_tunnel_proxy_auth(app.handle(), &main_webview)
+                .map_err(std::io::Error::other)?;
             main_webview.eval(&format!(
                 "window.__eefiOnekoBrowserUi=true;{}",
                 oneko::initialization_script()
@@ -91,7 +101,7 @@ pub fn run() {
                 WebviewUrl::External(initial_url),
             )
             .map_err(std::io::Error::other)?;
-            window.add_child(
+            window.as_ref().window().add_child(
                 builder,
                 tauri::LogicalPosition::new(0.0, 128.0),
                 tauri::LogicalSize::new(1180.0, 652.0),

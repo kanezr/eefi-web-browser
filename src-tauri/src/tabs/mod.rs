@@ -932,8 +932,13 @@ fn create_secondary_window(
     let state = BrowserState::for_window(label.clone(), is_private);
     state.initialize(initial_tab.clone(), groups)?;
     window_states.insert(label.clone(), state.clone())?;
+    let proxy_url = app
+        .state::<TunnelRuntime>()
+        .proxy_url()
+        .map_err(|error| format!("could not construct local proxy URL: {error}"))?;
     let builder =
         WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App("index.html".into()))
+            .proxy_url(proxy_url)
             .on_page_load(|webview, payload| {
                 let event = match payload.event() {
                     PageLoadEvent::Started => "started",
@@ -969,6 +974,10 @@ fn create_secondary_window(
         }
     };
     let initialize_result = (|| {
+        let chrome_webview = app
+            .get_webview(&label)
+            .ok_or_else(|| "browser chrome webview was not registered".to_string())?;
+        attach_tunnel_proxy_auth(&app, &chrome_webview)?;
         let parent_window = window.as_ref().window();
         let size = parent_window
             .inner_size()

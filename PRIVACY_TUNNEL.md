@@ -20,11 +20,11 @@ protections are already active.
 The tunnel is a browser-owned outbound client, never a server or relay. A
 Rust-managed HTTP forward proxy binds only to `127.0.0.1` on an OS-assigned
 port. It requires a fresh random Basic-auth credential for each app process.
-WebView2 receives the proxy address at page-webview creation, and its
+WebView2 receives the proxy address at WebView creation, and its
 `BasicAuthenticationRequested` callback supplies the credential only for the
 proxy's private challenge. The proxy has no listener on LAN interfaces and
-rejects unauthenticated requests. The browser chrome webview remains local and
-does not use this proxy.
+rejects unauthenticated requests. Browser chrome continues to load the local
+app origin; its app assets do not traverse the proxy.
 
 The proxy owns the sole active `TunnelBackend`. Its `dial` operation is the
 only way an authenticated proxy request can open an upstream stream. Off mode
@@ -34,12 +34,13 @@ TCP streams. A missing, connecting, or failed tunnel never silently falls back
 to direct traffic when the kill switch is enabled. No OS routes, adapters,
 drivers, or global proxy settings are changed.
 
-Webview proxy configuration is fixed at creation time. The listener therefore
-starts before page webviews and stays present for the app lifetime; changing
-mode changes the proxy's backend rather than changing the system proxy. All
-page webviews, including downloads, must be created with the same proxy and
-auth callback. Unsupported WebView2 runtimes must fail closed rather than
-create a direct-connected page.
+WebView proxy configuration is fixed at creation time. The listener therefore
+starts before any WebView and stays present for the app lifetime; changing mode
+changes the proxy's backend rather than changing the system proxy. All
+WebViews use the same proxy URL and browser arguments, and each gets the auth
+callback. This keeps WebView2's user-data-folder environment options
+consistent while tabs continue sharing their existing profile. Unsupported
+WebView2 runtimes must fail closed rather than create a direct-connected page.
 
 ## Crate choices
 
@@ -135,8 +136,11 @@ WireGuard, Tor, or leak protection.
 ## Known platform and security limits
 
 - `proxy_url` is a builder setting and does not reconfigure already-created
-  webviews. Keeping all page webviews on one long-lived local proxy avoids
-  rebuilds; the proxy must be initialized before any page can load.
+  webviews. Keeping all WebViews on one long-lived local proxy avoids rebuilds;
+  the proxy must be initialized before any WebView can load. Wry requires
+  WebViews with different browser arguments to use different data directories,
+  so chrome and page webviews use the same proxy arguments to retain their
+  shared profile.
 - Tauri documents Windows support for `proxy_url`; macOS requires the
   `macos-proxy` feature and macOS 14+, while Android/iOS are unsupported.
   Linux support depends on its Wry/WebKitGTK backend. This project targets
