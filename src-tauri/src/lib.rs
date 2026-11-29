@@ -5,6 +5,7 @@ mod oneko;
 mod privacy;
 pub mod storage;
 mod tabs;
+mod tunnel;
 mod update_apply;
 mod updater;
 
@@ -106,6 +107,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             tabs::list_tabs,
             tabs::active_tab_id,
+            tunnel::tunnel_wireguard_config_validate,
             tabs::toggle_page_devtools,
             tabs::open_page_print_dialog,
             tabs::toggle_reader_mode,
