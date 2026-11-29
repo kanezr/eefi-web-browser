@@ -1,6 +1,7 @@
 mod backend;
 mod proxy;
 mod wireguard;
+mod wireguard_backend;
 mod wireguard_config;
 mod wireguard_device;
 mod wireguard_stack;
@@ -11,25 +12,33 @@ pub(crate) use wireguard_config::{parse_wireguard_config, WireGuardConfig};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
-use tauri::{State, Webview, Wry};
+use tauri::{Emitter, State, Webview, Wry};
+use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
 use self::{
-    backend::{DirectBackend, TunnelBackend},
+    backend::{BlockedBackend, DirectBackend, SwitchableBackend, TunnelBackend},
     proxy::{attach_webview_auth, LocalProxy},
+    wireguard_backend::WireGuardBackend,
 };
 
 pub(crate) struct TunnelRuntime {
     proxy: LocalProxy,
-    backend: Arc<dyn TunnelBackend>,
+    backend: Arc<SwitchableBackend>,
+    operation: Mutex<()>,
 }
 
 impl TunnelRuntime {
     pub(crate) async fn start() -> io::Result<Self> {
-        let backend: Arc<dyn TunnelBackend> = Arc::new(DirectBackend);
+        let direct_backend: Arc<dyn TunnelBackend> = Arc::new(DirectBackend);
+        let backend = Arc::new(SwitchableBackend::new(direct_backend, "off"));
         backend.connect().await.map_err(io::Error::other)?;
         let proxy = LocalProxy::bind(backend.clone()).await?;
-        Ok(Self { proxy, backend })
+        Ok(Self {
+            proxy,
+            backend,
+            operation: Mutex::new(()),
+        })
     }
 
     pub(crate) fn proxy_url(&self) -> Result<url::Url, url::ParseError> {
@@ -48,8 +57,13 @@ impl TunnelRuntime {
     async fn status(&self) -> TunnelRuntimeStatus {
         let backend_status = self.backend.status().await;
         let stats = self.backend.stats().await;
+        let mode = self.backend.mode().await;
         TunnelRuntimeStatus {
-            mode: "off",
+            mode: if mode == "wireguard" && !backend_status.connected {
+                "error"
+            } else {
+                mode
+            },
             connected: backend_status.connected,
             bytes_sent: stats.bytes_sent,
             bytes_received: stats.bytes_received,
@@ -66,11 +80,61 @@ pub(crate) struct TunnelRuntimeStatus {
     bytes_received: u64,
 }
 
+fn emit_status(app: &tauri::AppHandle, status: &TunnelRuntimeStatus) -> Result<(), String> {
+    app.emit("tunnel-state-changed", status)
+        .map_err(|error| format!("could not emit tunnel state: {error}"))
+}
+
 #[tauri::command]
 pub(crate) async fn tunnel_status(
     tunnel: State<'_, TunnelRuntime>,
 ) -> Result<TunnelRuntimeStatus, String> {
     Ok(tunnel.status().await)
+}
+
+#[tauri::command]
+pub(crate) async fn tunnel_wireguard_connect(
+    app: tauri::AppHandle,
+    tunnel: State<'_, TunnelRuntime>,
+    mut config: String,
+) -> Result<TunnelRuntimeStatus, String> {
+    let _operation = tunnel.operation.lock().await;
+    let parsed = parse_wireguard_config(&config);
+    config.zeroize();
+    let parsed = parsed?;
+
+    let blocked: Arc<dyn TunnelBackend> = Arc::new(BlockedBackend);
+    tunnel.backend.replace(blocked, "connecting").await?;
+    emit_status(&app, &tunnel.status().await)?;
+
+    let wireguard = Arc::new(WireGuardBackend::new(parsed));
+    if let Err(error) = wireguard.connect().await {
+        tunnel.backend.set_mode("error").await;
+        emit_status(&app, &tunnel.status().await)?;
+        return Err(error);
+    }
+
+    tunnel
+        .backend
+        .replace(wireguard, "wireguard")
+        .await
+        .map_err(|error| format!("could not activate WireGuard backend: {error}"))?;
+    let status = tunnel.status().await;
+    emit_status(&app, &status)?;
+    Ok(status)
+}
+
+#[tauri::command]
+pub(crate) async fn tunnel_disconnect(
+    app: tauri::AppHandle,
+    tunnel: State<'_, TunnelRuntime>,
+) -> Result<TunnelRuntimeStatus, String> {
+    let _operation = tunnel.operation.lock().await;
+    let direct: Arc<dyn TunnelBackend> = Arc::new(DirectBackend);
+    tunnel.backend.replace(direct, "off").await?;
+    let status = tunnel.status().await;
+    emit_status(&app, &status)?;
+    Ok(status)
 }
 
 #[derive(Debug, Serialize)]

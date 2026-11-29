@@ -6,6 +6,8 @@ permissions = [
   "allow-active-tab-id",
   "allow-tunnel-status",
   "allow-tunnel-wireguard-config-validate",
+  "allow-tunnel-wireguard-connect",
+  "allow-tunnel-disconnect",
   "allow-toggle-page-devtools",
   "allow-open-page-print-dialog",
   "allow-toggle-reader-mode",

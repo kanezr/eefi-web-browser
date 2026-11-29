@@ -124,6 +124,8 @@ pub fn run() {
             tabs::active_tab_id,
             tunnel::tunnel_status,
             tunnel::tunnel_wireguard_config_validate,
+            tunnel::tunnel_wireguard_connect,
+            tunnel::tunnel_disconnect,
             tabs::toggle_page_devtools,
             tabs::open_page_print_dialog,
             tabs::toggle_reader_mode,

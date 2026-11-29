@@ -2,26 +2,23 @@
 
 ## Current implementation status
 
-The current increment starts a loopback-only HTTP proxy with a random
-per-process credential, uses it for all page WebViews, attaches WebView2's
-Basic Authentication callback, and routes requests through the currently
-selected backend (currently direct/off only). The proxy supports HTTP and
-CONNECT and has local tests for authentication and stream forwarding. It also
-contains a bounded WireGuard configuration parser, AllowedIPs routing policy,
-and a tested BoringTun peer engine with a connected UDP handshake/datagram
-transport. A bounded smoltcp IP device adapter and userspace IP/TCP stack now
-configure interface addresses and routes, select peers by AllowedIPs, and
-create TCP sockets whose emitted packets are checked against AllowedIPs and
-encrypted through the matching peer's UDP transport. The async UDP packet pump
-is tested bidirectionally against an in-process WireGuard peer, and a one-shot
-smoltcp/WireGuard exchange completes a TCP handshake. A long-running session
-driver and the proxy TCP stream bridge are not implemented.
+The loopback-only HTTP proxy uses a random per-process credential for all page
+WebViews and supports HTTP and CONNECT. It now supports switching from direct
+off mode to an authenticated WireGuard backend through Tauri commands. The
+backend handshakes configured peers, drives bounded smoltcp TCP sockets,
+bridges TCP streams, applies AllowedIPs routing, and fails closed rather than
+falling back to direct when a tunnel is connecting or unavailable. An
+end-to-end local-peer test covers TCP data in both directions. WireGuard
+currently accepts literal IP destinations only; hostname requests are rejected
+until DNS resolution is implemented through the tunnel. There is not yet a
+profile manager or tunnel UI.
+
 The current UDP transport resolves the configured peer endpoint through the
 OS resolver before its handshake when that endpoint is a hostname;
-browser-page DNS is not yet routed through this transport.
+this endpoint-resolution lookup is outside the tunnel.
 
-The long-running BoringTun-to-smoltcp session driver and proxy integration for
-WireGuard, Tor, kill switch, profile persistence, tunnel UI, and live WebView2
+Tor, persisted/encrypted profiles, configurable kill-switch and reconnect
+settings, tunneled DNS, leak protection, tunnel UI, and live WebView2
 proxy-authentication verification are **not implemented**.
 The design descriptions below are the intended behavior, not claims that those
 protections are already active.
@@ -140,9 +137,11 @@ proxy's local bind, authentication rejection, CONNECT forwarding, and HTTP
 request rewriting are covered by unit tests. The WebView2 authentication
 callback has not yet been live-tested in this environment.
 
-This increment does not complete Stage A: it has no WireGuard packet
-transport, no tunnel-mode UI, and no kill switch. Do not use it to claim
-WireGuard, Tor, or leak protection.
+Stage A remains incomplete: browser hostnames are rejected because tunneled
+DNS is not implemented, profiles are not persisted, and there is no tunnel UI
+or live WebView2 proxy-authentication test. The backend tests use an
+in-process peer; no real provider endpoint has been tested. Do not claim
+production-ready WireGuard, Tor, or leak protection.
 
 ## Known platform and security limits
 

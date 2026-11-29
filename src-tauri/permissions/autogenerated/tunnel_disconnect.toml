@@ -1,0 +1,7 @@
+[[permission]]
+identifier = "allow-tunnel-disconnect"
+description = "Enables the tunnel_disconnect command."
+
+[permission.commands]
+allow = ["tunnel_disconnect"]
+deny = []

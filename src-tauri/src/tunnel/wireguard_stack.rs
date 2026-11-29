@@ -6,7 +6,7 @@ use std::{
 
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    socket::tcp::{Socket as TcpSocket, State as TcpState},
+    socket::tcp::{RecvError as TcpRecvError, Socket as TcpSocket, State as TcpState},
     time::Instant,
     wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address},
 };
@@ -213,10 +213,13 @@ impl WireGuardIpStack {
         handle: SocketHandle,
         buffer: &mut [u8],
     ) -> io::Result<usize> {
-        self.sockets
-            .get_mut::<TcpSocket>(handle)
-            .recv_slice(buffer)
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "TCP receive buffer is empty"))
+        match self.sockets.get_mut::<TcpSocket>(handle).recv_slice(buffer) {
+            Ok(length) => Ok(length),
+            Err(TcpRecvError::Finished) => Ok(0),
+            Err(TcpRecvError::InvalidState) => Err(io::Error::other(
+                "TCP socket is not in a state that permits receiving",
+            )),
+        }
     }
 
     pub(crate) fn tcp_write(&mut self, handle: SocketHandle, buffer: &[u8]) -> io::Result<usize> {

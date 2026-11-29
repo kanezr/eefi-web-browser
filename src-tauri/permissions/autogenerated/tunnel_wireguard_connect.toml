@@ -1,0 +1,7 @@
+[[permission]]
+identifier = "allow-tunnel-wireguard-connect"
+description = "Enables the tunnel_wireguard_connect command."
+
+[permission.commands]
+allow = ["tunnel_wireguard_connect"]
+deny = []
