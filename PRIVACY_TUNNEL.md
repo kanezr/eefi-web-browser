@@ -12,7 +12,8 @@ and a tested BoringTun peer engine with a connected UDP handshake/datagram
 transport. A bounded smoltcp IP device adapter and userspace IP/TCP stack now
 configure interface addresses and routes, select peers by AllowedIPs, and
 create TCP sockets whose packets are emitted to the adapter. These components
-are still isolated building blocks: the peer engine, UDP transport, smoltcp
+include a bidirectional async UDP packet pump, tested against an in-process
+WireGuard peer. They are still isolated building blocks: the UDP pump, smoltcp
 stack, and proxy are not connected into a working tunnel or TCP stream bridge.
 The current UDP transport resolves the configured peer endpoint through the
 OS resolver before its handshake when that endpoint is a hostname;

@@ -10,6 +10,7 @@ use boringtun::{
 };
 use tokio::{
     net::UdpSocket,
+    sync::{mpsc, watch},
     time::{timeout_at, Instant},
 };
 
@@ -338,6 +339,63 @@ impl WireGuardUdpTransport {
         Ok(())
     }
 
+    pub(crate) async fn run(
+        mut self,
+        mut outgoing: mpsc::Receiver<Vec<u8>>,
+        incoming: mpsc::Sender<Vec<u8>>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        enum Event {
+            Datagram(io::Result<usize>),
+            Outgoing(Option<Vec<u8>>),
+            Timer,
+            Shutdown,
+        }
+
+        let mut input = vec![0; MAX_PACKET_SIZE];
+        let mut timer = tokio::time::interval(Duration::from_millis(250));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            let event = tokio::select! {
+                result = self.socket.recv(&mut input) => Event::Datagram(result),
+                packet = outgoing.recv() => Event::Outgoing(packet),
+                _ = timer.tick() => Event::Timer,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        Event::Shutdown
+                    } else {
+                        continue;
+                    }
+                },
+            };
+
+            match event {
+                Event::Datagram(result) => {
+                    let length = result?;
+                    let batch = self
+                        .engine
+                        .decapsulate(self.endpoint.ip(), &input[..length])
+                        .map_err(io::Error::other)?;
+                    for packet in batch.to_network {
+                        self.send_datagram(&packet).await?;
+                    }
+                    for packet in batch.to_tunnel {
+                        incoming.send(packet).await.map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "WireGuard IP packet receiver has stopped",
+                            )
+                        })?;
+                    }
+                }
+                Event::Outgoing(Some(packet)) => self.send_ip_packet(&packet).await?,
+                Event::Outgoing(None) | Event::Shutdown => return Ok(()),
+                Event::Timer => self.update_timers().await?,
+            }
+        }
+    }
+
     pub(crate) fn stats(&self) -> (u64, u64) {
         self.engine.stats()
     }
@@ -515,7 +573,6 @@ mod tests {
                 for response in batch.to_network {
                     server.send_to(&response, source).await?;
                 }
-
                 for _ in 0..8 {
                     let (length, source) = server.recv_from(&mut input).await?;
                     let batch = server_engine
@@ -555,6 +612,113 @@ mod tests {
                 .expect("server packet decrypted");
 
             assert_eq!(received, vec![packet.to_vec()]);
+        });
+    }
+
+    #[test]
+    fn udp_transport_pump_sends_and_receives_inner_packets() {
+        tauri::async_runtime::block_on(async {
+            let client_private = [1; 32];
+            let server_private = [2; 32];
+            let client_config = config(
+                &client_private,
+                &public_key(server_private),
+                "10.0.0.1/32",
+                "10.0.0.2/32",
+            );
+            let server_config = config(
+                &server_private,
+                &public_key(client_private),
+                "10.0.0.2/32",
+                "10.0.0.1/32",
+            );
+            let server = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind local WireGuard peer");
+            let endpoint = server.local_addr().expect("server endpoint");
+            let server_task = tauri::async_runtime::spawn(async move {
+                let mut engine =
+                    WireGuardPeerEngine::new(&server_config, 0, 2).expect("server peer");
+                let mut input = vec![0; MAX_PACKET_SIZE];
+                let (length, source) = server.recv_from(&mut input).await?;
+                let initiation = engine
+                    .decapsulate(source.ip(), &input[..length])
+                    .map_err(io::Error::other)?;
+                for response in initiation.to_network {
+                    server.send_to(&response, source).await?;
+                }
+
+                let mut inner_packet = None;
+                let mut peer_address = None;
+                for _ in 0..8 {
+                    let (length, source) = server.recv_from(&mut input).await?;
+                    let batch = engine
+                        .decapsulate(source.ip(), &input[..length])
+                        .map_err(io::Error::other)?;
+                    for response in batch.to_network {
+                        server.send_to(&response, source).await?;
+                    }
+                    if let Some(packet) = batch.to_tunnel.into_iter().next() {
+                        inner_packet = Some(packet);
+                        peer_address = Some(source);
+                        break;
+                    }
+                }
+                assert!(
+                    inner_packet.is_some(),
+                    "no inner IP packet reached the peer"
+                );
+                let reply = [
+                    0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1,
+                ];
+                let response = engine
+                    .encapsulate(&reply)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| io::Error::other("WireGuard reply was not encrypted"))?;
+                server
+                    .send_to(&response, peer_address.expect("peer address was captured"))
+                    .await?;
+                Ok::<_, io::Error>(())
+            });
+
+            let transport = timeout(
+                Duration::from_secs(3),
+                WireGuardUdpTransport::connect_to(&client_config, 0, 1, endpoint),
+            )
+            .await
+            .expect("UDP handshake timed out")
+            .expect("UDP handshake succeeded");
+            let (outgoing_tx, outgoing_rx) = mpsc::channel(1);
+            let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let pump = tauri::async_runtime::spawn(async move {
+                transport.run(outgoing_rx, incoming_tx, shutdown_rx).await
+            });
+            let packet = [
+                0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+            ];
+            outgoing_tx
+                .send(packet.to_vec())
+                .await
+                .expect("queue outbound packet");
+
+            let received = timeout(Duration::from_secs(3), incoming_rx.recv())
+                .await
+                .expect("reply packet timed out")
+                .expect("reply packet received");
+            assert_eq!(
+                received,
+                [0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1]
+            );
+            timeout(Duration::from_secs(3), server_task)
+                .await
+                .expect("server packet exchange timed out")
+                .expect("server task completed")
+                .expect("server packet exchange succeeded");
+            shutdown_tx.send(true).expect("stop packet pump");
+            pump.await
+                .expect("packet pump completed")
+                .expect("packet pump stopped cleanly");
         });
     }
 
