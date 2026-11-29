@@ -6,6 +6,7 @@ use std::{env, fs, path::Path};
 const APP_COMMANDS: &[&str] = &[
     "list_tabs",
     "active_tab_id",
+    "tunnel_status",
     "tunnel_wireguard_config_validate",
     "toggle_page_devtools",
     "open_page_print_dialog",

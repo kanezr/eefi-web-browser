@@ -2,12 +2,18 @@
 
 ## Current implementation status
 
-The current increment contains the architecture and staged roadmap, a bounded
-WireGuard configuration parser, and a trusted-chrome validation command that
-returns metadata without private-key contents. It does **not** yet create a
-proxy, connect a WireGuard or Tor backend, route page traffic, persist profiles,
-or provide a tunnel UI. The architectural descriptions below are the intended
-design, not claims that those runtime protections are already active.
+The current increment starts a loopback-only HTTP proxy with a random
+per-process credential, uses it for all page WebViews, attaches WebView2's
+Basic Authentication callback, and routes requests through the currently
+selected backend (currently direct/off only). The proxy supports HTTP and
+CONNECT and has local tests for authentication and stream forwarding. It also
+contains a bounded WireGuard configuration parser and a trusted-chrome
+validation command that does not return private-key contents.
+
+WireGuard packet transport, Tor, kill switch, profile persistence, tunnel UI,
+and live WebView2 proxy-authentication verification are **not implemented**.
+The design descriptions below are the intended behavior, not claims that those
+protections are already active.
 
 ## Architecture
 
@@ -106,6 +112,25 @@ Add byte counters, handshake/health monitoring, bounded exponential reconnect,
 sleep/wake handling, explicit bypass policies, settings/help, and keyboard
 shortcut. Test each routing/bypass combination and manually test network
 changes. Bypass is explicit direct routing and must be clearly shown to users.
+
+## Testing this increment
+
+Run the focused backend tests and frontend check from the repository root:
+
+```powershell
+cargo test --manifest-path src-tauri\Cargo.toml tunnel::
+npm run check
+```
+
+For a Windows runtime smoke test, install WebView2 Runtime 1.0.1150.38 or
+newer, run `npm run tauri dev`, and load both an HTTP and an HTTPS page. The
+proxy's local bind, authentication rejection, CONNECT forwarding, and HTTP
+request rewriting are covered by unit tests. The WebView2 authentication
+callback has not yet been live-tested in this environment.
+
+This increment does not complete Stage A: it has no WireGuard packet
+transport, no tunnel-mode UI, and no kill switch. Do not use it to claim
+WireGuard, Tor, or leak protection.
 
 ## Known platform and security limits
 

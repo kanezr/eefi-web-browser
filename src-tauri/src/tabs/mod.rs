@@ -25,6 +25,7 @@ use crate::storage::{
     set_setting, update_latest_title, DownloadLocation, DownloadProgress, DownloadPromptInfo,
     DownloadRuntime, SessionGroup, SessionSnapshot, SessionTab, StorageService,
 };
+use crate::tunnel::TunnelRuntime;
 
 static PRIVATE_WINDOW_COUNTER: AtomicU64 = AtomicU64::new(1);
 const TAB_SLEEP_SETTING_KEY: &str = "performance.tab_sleep_timeout_seconds";
@@ -984,7 +985,7 @@ fn create_secondary_window(
             download_location,
             initial_tab.id.clone(),
             WebviewUrl::External(page_url),
-        );
+        )?;
         eprintln!("[browser-window:{label}] attaching initial page webview");
         let page = parent_window
             .add_child(
@@ -997,6 +998,7 @@ fn create_secondary_window(
             )
             .map_err(|error| format!("could not create browser tab: {error}"))?;
         eprintln!("[browser-window:{label}] initial page webview attached");
+        attach_tunnel_proxy_auth(&app, &page)?;
         adblock::attach_to_webview(&page, adblock_service, privacy_service)?;
         attach_url_history_tracking(app.clone(), &page, state.clone())?;
         attach_download_tracking(&app, &page)?;
@@ -1058,7 +1060,11 @@ pub fn page_builder(
     download_location: DownloadLocation,
     tab_id: String,
     url: WebviewUrl,
-) -> WebviewBuilder<Wry> {
+) -> Result<WebviewBuilder<Wry>, String> {
+    let proxy_url = app
+        .state::<TunnelRuntime>()
+        .proxy_url()
+        .map_err(|error| format!("could not construct local proxy URL: {error}"))?;
     let label = state.page_label(&tab_id);
     let window_label = state.window_label().to_string();
     let title_window_label = window_label.clone();
@@ -1077,10 +1083,11 @@ pub fn page_builder(
     let title_tab_id = tab_id;
     let download_location_for_hook = download_location;
     let builder = WebviewBuilder::new(label, url)
+        .proxy_url(proxy_url)
         .devtools(true)
         .initialization_script_for_all_frames(DEVTOOLS_F12_SCRIPT)
         .initialization_script(crate::oneko::initialization_script());
-    builder.on_page_load(move |page, payload| {
+    Ok(builder.on_page_load(move |page, payload| {
             let url = payload.url().to_string();
             let finished = matches!(payload.event(), PageLoadEvent::Finished);
             if finished && !is_http_url(&url) {
@@ -1358,7 +1365,14 @@ pub fn page_builder(
             _ => true,
         })
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
-        .incognito(is_private)
+        .incognito(is_private))
+}
+
+pub(crate) fn attach_tunnel_proxy_auth(
+    app: &AppHandle,
+    webview: &Webview<Wry>,
+) -> Result<(), String> {
+    app.state::<TunnelRuntime>().attach_to_webview(webview)
 }
 
 pub fn attach_download_tracking(app: &AppHandle, webview: &Webview<Wry>) -> Result<(), String> {
@@ -2986,7 +3000,7 @@ fn create_tab_blocking(
         download_location,
         tab_id.clone(),
         WebviewUrl::External(blank_url),
-    );
+    )?;
     let view = window
         .add_child(
             builder,
@@ -2995,6 +3009,12 @@ fn create_tab_blocking(
         )
         .map_err(|error| format!("could not create browser tab: {error}"))?;
 
+    if let Err(error) = attach_tunnel_proxy_auth(&app, &view) {
+        if let Err(close_error) = view.close() {
+            eprintln!("could not close browser tab after proxy setup failed: {close_error}");
+        }
+        return Err(error);
+    }
     if let Err(error) = view.hide() {
         if let Err(close_error) = view.close() {
             eprintln!("could not close uninitialized browser tab: {close_error}");
@@ -3789,7 +3809,7 @@ fn restore_sleeping_tab_webview(
         download_location,
         tab.id.clone(),
         WebviewUrl::External(blank_url),
-    );
+    )?;
     let view = window
         .add_child(
             builder,
@@ -3800,6 +3820,12 @@ fn restore_sleeping_tab_webview(
             ),
         )
         .map_err(|error| format!("could not restore sleeping tab: {error}"))?;
+    if let Err(error) = attach_tunnel_proxy_auth(app, &view) {
+        if let Err(close_error) = view.close() {
+            eprintln!("could not close restored tab after proxy setup failed: {close_error}");
+        }
+        return Err(error);
+    }
     if let Err(error) = view.hide() {
         if let Err(close_error) = view.close() {
             eprintln!("could not close partially restored tab: {close_error}");

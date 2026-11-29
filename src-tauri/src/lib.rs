@@ -31,6 +31,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let tunnel_runtime = tauri::async_runtime::block_on(tunnel::TunnelRuntime::start())?;
+            app.manage(tunnel_runtime);
             let adblock_service = adblock::AdblockService::new();
             let adblock_directory = app.path().app_data_dir()?.join("adblock");
             app.manage(adblock_service.clone());
@@ -87,7 +89,8 @@ pub fn run() {
                 download_location,
                 "1".to_string(),
                 WebviewUrl::External(initial_url),
-            );
+            )
+            .map_err(std::io::Error::other)?;
             window.add_child(
                 builder,
                 tauri::LogicalPosition::new(0.0, 128.0),
@@ -96,6 +99,8 @@ pub fn run() {
             let initial_page = app
                 .get_webview("page-1")
                 .ok_or("initial page webview was not registered")?;
+            tabs::attach_tunnel_proxy_auth(app.handle(), &initial_page)
+                .map_err(std::io::Error::other)?;
             adblock::attach_to_webview(&initial_page, adblock, privacy)
                 .map_err(std::io::Error::other)?;
             tabs::attach_url_history_tracking(app_handle, &initial_page, state)
@@ -107,6 +112,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             tabs::list_tabs,
             tabs::active_tab_id,
+            tunnel::tunnel_status,
             tunnel::tunnel_wireguard_config_validate,
             tabs::toggle_page_devtools,
             tabs::open_page_print_dialog,
@@ -218,6 +224,9 @@ pub fn run() {
                 .clone();
             let cleanup_finished = exit_cleanup_finished.clone();
             tauri::async_runtime::spawn(async move {
+                if let Err(error) = app_handle.state::<tunnel::TunnelRuntime>().shutdown().await {
+                    eprintln!("could not stop browser tunnel proxy: {error}");
+                }
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     tabs::flush_session_on_exit(&app_handle),

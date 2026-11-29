@@ -4,6 +4,7 @@ description = "Permissions required by the trusted browser chrome."
 permissions = [
   "allow-list-tabs",
   "allow-active-tab-id",
+  "allow-tunnel-status",
   "allow-tunnel-wireguard-config-validate",
   "allow-toggle-page-devtools",
   "allow-open-page-print-dialog",

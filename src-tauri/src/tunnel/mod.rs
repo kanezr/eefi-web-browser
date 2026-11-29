@@ -1,10 +1,74 @@
+mod backend;
+mod proxy;
 mod wireguard_config;
+
+use std::{io, sync::Arc};
 
 pub(crate) use wireguard_config::{parse_wireguard_config, WireGuardConfig};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
+use tauri::{State, Webview, Wry};
 use zeroize::Zeroize;
+
+use self::{
+    backend::{DirectBackend, TunnelBackend},
+    proxy::{attach_webview_auth, LocalProxy},
+};
+
+pub(crate) struct TunnelRuntime {
+    proxy: LocalProxy,
+    backend: Arc<dyn TunnelBackend>,
+}
+
+impl TunnelRuntime {
+    pub(crate) async fn start() -> io::Result<Self> {
+        let backend: Arc<dyn TunnelBackend> = Arc::new(DirectBackend);
+        backend.connect().await.map_err(io::Error::other)?;
+        let proxy = LocalProxy::bind(backend.clone()).await?;
+        Ok(Self { proxy, backend })
+    }
+
+    pub(crate) fn proxy_url(&self) -> Result<url::Url, url::ParseError> {
+        self.proxy.proxy_url()
+    }
+
+    pub(crate) fn attach_to_webview(&self, webview: &Webview<Wry>) -> Result<(), String> {
+        attach_webview_auth(webview, self.proxy.address(), self.proxy.credentials())
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), String> {
+        self.proxy.shutdown();
+        self.backend.disconnect().await
+    }
+
+    async fn status(&self) -> TunnelRuntimeStatus {
+        let backend_status = self.backend.status().await;
+        let stats = self.backend.stats().await;
+        TunnelRuntimeStatus {
+            mode: "off",
+            connected: backend_status.connected,
+            bytes_sent: stats.bytes_sent,
+            bytes_received: stats.bytes_received,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TunnelRuntimeStatus {
+    mode: &'static str,
+    connected: bool,
+    bytes_sent: u64,
+    bytes_received: u64,
+}
+
+#[tauri::command]
+pub(crate) async fn tunnel_status(
+    tunnel: State<'_, TunnelRuntime>,
+) -> Result<TunnelRuntimeStatus, String> {
+    Ok(tunnel.status().await)
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
