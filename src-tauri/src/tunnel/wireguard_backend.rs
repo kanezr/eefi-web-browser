@@ -13,12 +13,14 @@ use async_trait::async_trait;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     sync::{mpsc, oneshot, watch, Mutex},
+    time::timeout,
 };
 
 use super::{
     backend::{BackendStatus, BoxedTunnelStream, TunnelBackend, TunnelStats},
     wireguard::{WireGuardPeerEngine, WireGuardUdpTransport},
     wireguard_config::WireGuardConfig,
+    wireguard_dns,
     wireguard_stack::WireGuardIpStack,
 };
 
@@ -29,6 +31,8 @@ const COMMAND_QUEUE_CAPACITY: usize = 128;
 const PACKET_QUEUE_CAPACITY: usize = 256;
 const STREAM_DATA_QUEUE_CAPACITY: usize = 8;
 const STACK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_DNS_RESPONSE_SIZE: usize = 4096;
 
 type OpenResult = io::Result<(smoltcp::iface::SocketHandle, mpsc::Receiver<Vec<u8>>)>;
 
@@ -104,6 +108,113 @@ impl WireGuardBackend {
                     "WireGuard backend is not connected",
                 )
             })
+    }
+
+    async fn dial_ip(&self, address: IpAddr, port: u16) -> io::Result<BoxedTunnelStream> {
+        let commands = self.commands().await?;
+        let (response_tx, response_rx) = oneshot::channel();
+        commands
+            .send(Command::Open {
+                remote: SocketAddr::new(address, port),
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "WireGuard session stopped before opening the connection",
+                )
+            })?;
+        let (handle, inbound) = response_rx.await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "WireGuard session stopped before opening the connection",
+            )
+        })??;
+
+        let (browser_stream, stack_stream) = tokio::io::duplex(64 * 1024);
+        let stream_commands = commands.clone();
+        tauri::async_runtime::spawn(async move {
+            relay_stream(stack_stream, stream_commands, handle, inbound).await;
+        });
+        Ok(Box::new(browser_stream))
+    }
+
+    async fn resolve_hostname(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        if self.config.interface.dns.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "WireGuard configuration has no DNS servers; hostname lookup is blocked",
+            ));
+        }
+
+        let mut last_error = None;
+        for resolver in &self.config.interface.dns {
+            let mut query_id = [0; 2];
+            getrandom::fill(&mut query_id).map_err(|error| {
+                io::Error::other(format!("could not seed DNS transaction ID: {error}"))
+            })?;
+            let query_id = u16::from_be_bytes(query_id);
+            match self.query_dns(*resolver, host, query_id).await {
+                Ok(addresses) => {
+                    let routed: Vec<IpAddr> = addresses
+                        .into_iter()
+                        .filter(|address| self.config_routes(*address))
+                        .collect();
+                    if !routed.is_empty() {
+                        return Ok(routed);
+                    }
+                    last_error = Some(io::Error::new(
+                        io::ErrorKind::NetworkUnreachable,
+                        "DNS returned no addresses allowed by the WireGuard routes",
+                    ));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "WireGuard DNS lookup returned no usable address",
+            )
+        }))
+    }
+
+    fn config_routes(&self, address: IpAddr) -> bool {
+        self.config.peers.iter().any(|peer| {
+            peer.endpoint.is_some()
+                && peer
+                    .allowed_ips
+                    .iter()
+                    .any(|network| network.contains(address))
+        })
+    }
+
+    async fn query_dns(&self, resolver: IpAddr, host: &str, id: u16) -> io::Result<Vec<IpAddr>> {
+        let query = wireguard_dns::build_query(host, id)?;
+        timeout(DNS_QUERY_TIMEOUT, async {
+            let mut stream = self.dial_ip(resolver, 53).await?;
+            let query_length = u16::try_from(query.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "DNS query is too large")
+            })?;
+            stream.write_all(&query_length.to_be_bytes()).await?;
+            stream.write_all(&query).await?;
+
+            let mut length_bytes = [0; 2];
+            stream.read_exact(&mut length_bytes).await?;
+            let response_length = usize::from(u16::from_be_bytes(length_bytes));
+            if !(12..=MAX_DNS_RESPONSE_SIZE).contains(&response_length) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DNS response length is outside the accepted bounds",
+                ));
+            }
+            let mut response = vec![0; response_length];
+            stream.read_exact(&mut response).await?;
+            wireguard_dns::parse_response(&response, id)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WireGuard DNS query timed out"))?
     }
 }
 
@@ -215,45 +326,29 @@ impl TunnelBackend for WireGuardBackend {
     }
 
     async fn dial(&self, host: &str, port: u16) -> io::Result<BoxedTunnelStream> {
-        let address = host.parse::<IpAddr>().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "WireGuard requires an IP address until tunneled DNS is available",
-            )
-        })?;
         if port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "WireGuard destination port must be nonzero",
             ));
         }
-        let commands = self.commands().await?;
-        let (response_tx, response_rx) = oneshot::channel();
-        commands
-            .send(Command::Open {
-                remote: SocketAddr::new(address, port),
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "WireGuard session stopped before opening the connection",
-                )
-            })?;
-        let (handle, inbound) = response_rx.await.map_err(|_| {
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(address) => vec![address],
+            Err(_) => self.resolve_hostname(host).await?,
+        };
+        let mut last_error = None;
+        for address in addresses {
+            match self.dial_ip(address, port).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
             io::Error::new(
-                io::ErrorKind::NotConnected,
-                "WireGuard session stopped before opening the connection",
+                io::ErrorKind::AddrNotAvailable,
+                "WireGuard DNS lookup returned no usable address",
             )
-        })??;
-
-        let (browser_stream, stack_stream) = tokio::io::duplex(64 * 1024);
-        let stream_commands = commands.clone();
-        tauri::async_runtime::spawn(async move {
-            relay_stream(stack_stream, stream_commands, handle, inbound).await;
-        });
-        Ok(Box::new(browser_stream))
+        }))
     }
 }
 
@@ -668,6 +763,17 @@ mod tests {
         packet
     }
 
+    fn dns_ipv4_answer(query: &[u8], address: [u8; 4]) -> Vec<u8> {
+        let mut response = query.to_vec();
+        response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        response[8..10].fill(0);
+        response[10..12].fill(0);
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+        response.extend_from_slice(&address);
+        response
+    }
+
     #[test]
     fn backend_dials_through_smoltcp_and_wireguard() {
         tauri::async_runtime::block_on(async {
@@ -847,6 +953,199 @@ mod tests {
             };
             assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
             assert!(!backend.status().await.connected);
+        });
+    }
+
+    #[test]
+    fn hostname_dns_query_uses_wireguard_and_rejects_unrouted_answers() {
+        tauri::async_runtime::block_on(async {
+            let client_private = [3; 32];
+            let server_private = [4; 32];
+            let server = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind local WireGuard peer");
+            let endpoint = server.local_addr().expect("server endpoint");
+            let server_config = parse_wireguard_config(&format!(
+                "[Interface]\nPrivateKey = {}\nAddress = 10.0.0.2/32\n\
+                 [Peer]\nPublicKey = {}\nAllowedIPs = 10.0.0.1/32\n",
+                STANDARD.encode(server_private),
+                STANDARD.encode(public_key(client_private)),
+            ))
+            .expect("parse server config");
+            let server_task = tauri::async_runtime::spawn(async move {
+                let mut engine =
+                    WireGuardPeerEngine::new(&server_config, 0, 2).expect("server peer");
+                let mut input = vec![0; 65_535];
+                let (length, source) = server.recv_from(&mut input).await?;
+                let initiation = engine
+                    .decapsulate(source.ip(), &input[..length])
+                    .map_err(io::Error::other)?;
+                for response in initiation.to_network {
+                    server.send_to(&response, source).await?;
+                }
+
+                let mut query_bytes = Vec::new();
+                for _ in 0..16 {
+                    let (length, source) =
+                        timeout(Duration::from_secs(2), server.recv_from(&mut input))
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::TimedOut, "DNS packet timed out")
+                            })??;
+                    let batch = engine
+                        .decapsulate(source.ip(), &input[..length])
+                        .map_err(io::Error::other)?;
+                    for packet in batch.to_tunnel {
+                        let header_length = usize::from(packet[0] & 0x0f) * 4;
+                        let tcp_header_length = usize::from(packet[header_length + 12] >> 4) * 4;
+                        let payload_start = header_length + tcp_header_length;
+                        let flags = packet[header_length + 13];
+                        let client_port = u16::from_be_bytes(
+                            packet[header_length..header_length + 2].try_into().unwrap(),
+                        );
+                        let destination_port = u16::from_be_bytes(
+                            packet[header_length + 2..header_length + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let client_sequence = u32::from_be_bytes(
+                            packet[header_length + 4..header_length + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        if flags & 0x02 != 0 && flags & 0x10 == 0 {
+                            let syn_ack = tcp_ipv4_packet(
+                                [10, 0, 0, 2],
+                                [10, 0, 0, 1],
+                                destination_port,
+                                client_port,
+                                100,
+                                client_sequence.wrapping_add(1),
+                                0x12,
+                                &[],
+                            );
+                            let response = engine
+                                .encapsulate(&syn_ack)
+                                .map_err(io::Error::other)?
+                                .ok_or_else(|| {
+                                    io::Error::other("WireGuard SYN-ACK not encrypted")
+                                })?;
+                            server.send_to(&response, source).await?;
+                            continue;
+                        }
+
+                        let payload = packet.get(payload_start..).unwrap_or_default();
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        query_bytes.extend_from_slice(payload);
+                        if query_bytes.len() < 2 {
+                            let acknowledgment = tcp_ipv4_packet(
+                                [10, 0, 0, 2],
+                                [10, 0, 0, 1],
+                                destination_port,
+                                client_port,
+                                101,
+                                client_sequence.wrapping_add(payload.len() as u32),
+                                0x10,
+                                &[],
+                            );
+                            let response = engine
+                                .encapsulate(&acknowledgment)
+                                .map_err(io::Error::other)?
+                                .ok_or_else(|| io::Error::other("WireGuard ACK not encrypted"))?;
+                            server.send_to(&response, source).await?;
+                            continue;
+                        }
+                        let query_length =
+                            usize::from(u16::from_be_bytes([query_bytes[0], query_bytes[1]]));
+                        if query_bytes.len() < query_length + 2 {
+                            let acknowledgment = tcp_ipv4_packet(
+                                [10, 0, 0, 2],
+                                [10, 0, 0, 1],
+                                destination_port,
+                                client_port,
+                                101,
+                                client_sequence.wrapping_add(payload.len() as u32),
+                                0x10,
+                                &[],
+                            );
+                            let response = engine
+                                .encapsulate(&acknowledgment)
+                                .map_err(io::Error::other)?
+                                .ok_or_else(|| io::Error::other("WireGuard ACK not encrypted"))?;
+                            server.send_to(&response, source).await?;
+                            continue;
+                        }
+
+                        let query = &query_bytes[2..query_length + 2];
+                        let dns_response = dns_ipv4_answer(query, [203, 0, 113, 9]);
+                        let mut framed_response =
+                            (dns_response.len() as u16).to_be_bytes().to_vec();
+                        framed_response.extend_from_slice(&dns_response);
+                        let tcp_response = tcp_ipv4_packet(
+                            [10, 0, 0, 2],
+                            [10, 0, 0, 1],
+                            destination_port,
+                            client_port,
+                            101,
+                            client_sequence.wrapping_add(payload.len() as u32),
+                            0x18,
+                            &framed_response,
+                        );
+                        let response = engine
+                            .encapsulate(&tcp_response)
+                            .map_err(io::Error::other)?
+                            .ok_or_else(|| {
+                                io::Error::other("WireGuard DNS response was not encrypted")
+                            })?;
+                        server.send_to(&response, source).await?;
+                        return Ok::<_, io::Error>(query.to_vec());
+                    }
+                    for response in batch.to_network {
+                        server.send_to(&response, source).await?;
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WireGuard peer did not receive a complete DNS query",
+                ))
+            });
+
+            let client_config = parse_wireguard_config(&format!(
+                "[Interface]\nPrivateKey = {}\nAddress = 10.0.0.1/32\nDNS = 10.0.0.2\n\
+                 [Peer]\nPublicKey = {}\nEndpoint = {endpoint}\nAllowedIPs = 10.0.0.2/32\n",
+                STANDARD.encode(client_private),
+                STANDARD.encode(public_key(server_private)),
+            ))
+            .expect("parse client config");
+            let backend = WireGuardBackend::new(client_config);
+            timeout(Duration::from_secs(3), backend.connect())
+                .await
+                .expect("WireGuard connect timed out")
+                .expect("WireGuard backend connected");
+
+            let error = match timeout(Duration::from_secs(3), backend.dial("example.test", 443))
+                .await
+                .expect("hostname lookup timed out")
+            {
+                Ok(_) => panic!("unrouted DNS answer unexpectedly connected"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), io::ErrorKind::NetworkUnreachable);
+            let observed_query = timeout(Duration::from_secs(3), server_task)
+                .await
+                .expect("DNS peer response timed out")
+                .expect("DNS peer task completed")
+                .expect("DNS query reached the WireGuard peer");
+            assert_eq!(&observed_query[4..6], &[0, 2]);
+            assert!(observed_query
+                .windows(b"example\x04test".len())
+                .any(|window| window == b"example\x04test"));
+            backend
+                .disconnect()
+                .await
+                .expect("disconnect WireGuard backend");
         });
     }
 

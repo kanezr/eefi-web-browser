@@ -9,9 +9,11 @@ backend handshakes configured peers, drives bounded smoltcp TCP sockets,
 bridges TCP streams, applies AllowedIPs routing, and fails closed rather than
 falling back to direct when a tunnel is connecting or unavailable. An
 end-to-end local-peer test covers TCP data in both directions. WireGuard
-currently accepts literal IP destinations only; hostname requests are rejected
-until DNS resolution is implemented through the tunnel. There is not yet a
-profile manager or tunnel UI.
+resolves page hostnames using A and AAAA queries over TCP to the DNS servers
+from the imported configuration, through the WireGuard stack. The resolver
+address and returned destination must both be covered by connected peers'
+AllowedIPs; failures do not fall back to the system resolver. There is not yet
+a profile manager or tunnel UI.
 
 The current UDP transport resolves the configured peer endpoint through the
 OS resolver before its handshake when that endpoint is a hostname;
@@ -137,11 +139,10 @@ proxy's local bind, authentication rejection, CONNECT forwarding, and HTTP
 request rewriting are covered by unit tests. The WebView2 authentication
 callback has not yet been live-tested in this environment.
 
-Stage A remains incomplete: browser hostnames are rejected because tunneled
-DNS is not implemented, profiles are not persisted, and there is no tunnel UI
-or live WebView2 proxy-authentication test. The backend tests use an
-in-process peer; no real provider endpoint has been tested. Do not claim
-production-ready WireGuard, Tor, or leak protection.
+Stage A remains incomplete: profiles are not persisted, there is no tunnel UI,
+and WebView2 proxy authentication has not been live-tested. The backend tests
+use an in-process peer; no real provider endpoint has been tested. Do not claim
+production-ready WireGuard, Tor, or complete leak protection.
 
 ## Known platform and security limits
 
@@ -155,9 +156,11 @@ production-ready WireGuard, Tor, or leak protection.
   `macos-proxy` feature and macOS 14+, while Android/iOS are unsupported.
   Linux support depends on its Wry/WebKitGTK backend. This project targets
   Windows and will not claim other platforms without runtime tests.
-- WebRTC, UDP, IPv6, DNS, browser updates, and filter-list networking are
-  separate leak surfaces. They are not protected merely because HTTP(S) uses
-  a proxy; each requires explicit routing/blocking and runtime verification.
+- WebRTC, UDP, IPv6, browser updates, and filter-list networking are separate
+  leak surfaces. Page DNS uses configured resolvers over the tunnel, but
+  resolving a hostname-based WireGuard endpoint during bootstrap still uses
+  the OS resolver. Other leak surfaces require explicit routing/blocking and
+  runtime verification.
 - Tor mode cannot provide Tor Browser's anti-fingerprinting protections.
   Streaming and large downloads may be slow or refused by sites.
 - The feature is not complete until each stage passes its tests and the

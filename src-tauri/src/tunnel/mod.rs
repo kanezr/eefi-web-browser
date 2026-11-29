@@ -4,6 +4,7 @@ mod wireguard;
 mod wireguard_backend;
 mod wireguard_config;
 mod wireguard_device;
+mod wireguard_dns;
 mod wireguard_stack;
 
 use std::{io, sync::Arc};
