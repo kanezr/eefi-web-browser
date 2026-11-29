@@ -3,6 +3,7 @@ mod proxy;
 mod wireguard;
 mod wireguard_config;
 mod wireguard_device;
+mod wireguard_stack;
 
 use std::{io, sync::Arc};
 

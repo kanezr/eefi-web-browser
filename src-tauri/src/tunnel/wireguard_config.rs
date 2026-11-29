@@ -46,12 +46,25 @@ pub(crate) struct WireGuardConfig {
     pub(crate) peers: Vec<WireGuardPeer>,
 }
 
-impl WireGuardConfig {
-    #[allow(dead_code)]
+pub(crate) struct WireGuardRoutingTable {
+    peers: Vec<Vec<IpNetwork>>,
+}
+
+impl WireGuardRoutingTable {
+    pub(crate) fn new(config: &WireGuardConfig) -> Self {
+        Self {
+            peers: config
+                .peers
+                .iter()
+                .map(|peer| peer.allowed_ips.clone())
+                .collect(),
+        }
+    }
+
     pub(crate) fn peer_index_for_address(&self, address: IpAddr) -> Option<usize> {
         let mut selected = None;
-        for (index, peer) in self.peers.iter().enumerate() {
-            for network in &peer.allowed_ips {
+        for (index, networks) in self.peers.iter().enumerate() {
+            for network in networks {
                 let more_specific = match selected {
                     None => true,
                     Some((_, prefix)) => network.prefix > prefix,
@@ -542,21 +555,22 @@ mod tests {
             key(3),
         );
         let config = parse_wireguard_config(&config).expect("parse config");
+        let routes = WireGuardRoutingTable::new(&config);
 
         assert_eq!(
-            config.peer_index_for_address("10.64.12.3".parse().unwrap()),
+            routes.peer_index_for_address("10.64.12.3".parse().unwrap()),
             Some(1)
         );
         assert_eq!(
-            config.peer_index_for_address("8.8.8.8".parse().unwrap()),
+            routes.peer_index_for_address("8.8.8.8".parse().unwrap()),
             Some(0)
         );
         assert_eq!(
-            config.peer_index_for_address("2001:db8:64::1".parse().unwrap()),
+            routes.peer_index_for_address("2001:db8:64::1".parse().unwrap()),
             Some(1)
         );
         assert_eq!(
-            config.peer_index_for_address("2001:4860::1".parse().unwrap()),
+            routes.peer_index_for_address("2001:4860::1".parse().unwrap()),
             Some(0)
         );
     }
@@ -565,17 +579,18 @@ mod tests {
     fn allowed_ip_route_rejects_addresses_outside_all_peer_prefixes() {
         let config = minimal_config().replace("0.0.0.0/0, ::/0", "10.64.0.0/16");
         let config = parse_wireguard_config(&config).expect("parse config");
+        let routes = WireGuardRoutingTable::new(&config);
 
         assert_eq!(
-            config.peer_index_for_address("10.64.5.6".parse().unwrap()),
+            routes.peer_index_for_address("10.64.5.6".parse().unwrap()),
             Some(0)
         );
         assert_eq!(
-            config.peer_index_for_address("10.65.5.6".parse().unwrap()),
+            routes.peer_index_for_address("10.65.5.6".parse().unwrap()),
             None
         );
         assert_eq!(
-            config.peer_index_for_address("fd00::2".parse().unwrap()),
+            routes.peer_index_for_address("fd00::2".parse().unwrap()),
             None
         );
     }

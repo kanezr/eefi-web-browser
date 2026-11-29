@@ -9,14 +9,16 @@ selected backend (currently direct/off only). The proxy supports HTTP and
 CONNECT and has local tests for authentication and stream forwarding. It also
 contains a bounded WireGuard configuration parser, AllowedIPs routing policy,
 and a tested BoringTun peer engine with a connected UDP handshake/datagram
-transport. The peer engine and UDP transport are not yet connected to the
-proxy. A bounded smoltcp IP device adapter has been added and tested with an
-IP interface, but peer routes and TCP stream bridging are not implemented.
+transport. A bounded smoltcp IP device adapter and userspace IP/TCP stack now
+configure interface addresses and routes, select peers by AllowedIPs, and
+create TCP sockets whose packets are emitted to the adapter. These components
+are still isolated building blocks: the peer engine, UDP transport, smoltcp
+stack, and proxy are not connected into a working tunnel or TCP stream bridge.
 The current UDP transport resolves the configured peer endpoint through the
 OS resolver before its handshake when that endpoint is a hostname;
 browser-page DNS is not yet routed through this transport.
 
-The connected smoltcp TCP/IP stack and proxy integration for WireGuard, Tor,
+The BoringTun-to-smoltcp packet pump and proxy integration for WireGuard, Tor,
 kill switch, profile persistence, tunnel UI, and live WebView2
 proxy-authentication verification are **not implemented**.
 The design descriptions below are the intended behavior, not claims that those
@@ -123,7 +125,7 @@ changes. Bypass is explicit direct routing and must be clearly shown to users.
 
 ## Testing this increment
 
-Run the focused backend tests and frontend check from the repository root:
+Run the backend tests and frontend check from the repository root:
 
 ```powershell
 cargo test --manifest-path src-tauri\Cargo.toml tunnel::
