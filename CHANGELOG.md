@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Load privacy preferences before creating the initial page so HTTPS-only and
+  third-party-cookie protections apply to its first navigation.
 - Log and default corrupt ad-block enabled and custom-list settings instead of
   blocking ad-block preference commands.
 - Default corrupt privacy boolean settings to disabled and log the invalid

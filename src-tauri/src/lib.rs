@@ -43,6 +43,12 @@ pub fn run() {
             let database_path = app.path().app_data_dir()?.join("eefi-browser.sqlite3");
             let storage_service = storage::StorageService::new(database_path);
             app.manage(storage_service.clone());
+            let privacy = app.state::<privacy::PrivacyService>().inner().clone();
+            tauri::async_runtime::block_on(privacy::ensure_preferences_loaded(
+                &storage_service,
+                &privacy,
+            ))
+            .map_err(std::io::Error::other)?;
             adblock::start_filter_updates(adblock_service, adblock_directory, storage_service);
             let download_directory = app.path().download_dir()?;
             std::fs::create_dir_all(&download_directory)?;
@@ -63,7 +69,6 @@ pub fn run() {
             let storage = app.state::<storage::StorageService>().inner().clone();
             let download_location = app.state::<storage::DownloadLocation>().inner().clone();
             let adblock = app.state::<adblock::AdblockService>().inner().clone();
-            let privacy = app.state::<privacy::PrivacyService>().inner().clone();
             let tab_sleep_policy = tabs::TabSleepPolicy::default();
             app.manage(tab_sleep_policy.clone());
             tabs::start_tab_sleep_monitor(
