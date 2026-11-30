@@ -123,7 +123,8 @@
   let editId = $state<number | null>(null);
   let title = $state("");
   let url = $state("");
-  let folderId = $state("");
+  let bookmarkFolderFilter = $state("");
+  let editorFolderId = $state("");
   let onBar = $state(false);
   let newFolderName = $state("");
   let historyRange = $state("all");
@@ -198,7 +199,7 @@
   async function loadBookmarks(
     request = ++searchRequest,
     searchQuery = query,
-    selectedFolderId = folderId,
+    selectedFolderId = bookmarkFolderFilter,
   ) {
     if (request !== searchRequest) return;
     try {
@@ -238,7 +239,7 @@
     const request = ++searchRequest;
     const searchView = view;
     const searchQuery = query;
-    const selectedFolderId = folderId;
+    const selectedFolderId = bookmarkFolderFilter;
     const timeout = window.setTimeout(() => {
       if (searchTimeout === timeout) searchTimeout = undefined;
       if (request !== searchRequest) return;
@@ -677,7 +678,7 @@
 
   $effect(() => {
     void view;
-    void folderId;
+    void bookmarkFolderFilter;
     if (view === "privacy") void currentUrl;
     if (searchTimeout !== undefined) window.clearTimeout(searchTimeout);
     searchTimeout = undefined;
@@ -718,7 +719,7 @@
     editId = null;
     title = "";
     url = "";
-    folderId = "";
+    editorFolderId = "";
     onBar = false;
   }
 
@@ -726,13 +727,13 @@
     editId = bookmark.id;
     title = bookmark.title;
     url = bookmark.url;
-    folderId = bookmark.folderId?.toString() ?? "";
+    editorFolderId = bookmark.folderId?.toString() ?? "";
     onBar = bookmark.onBar;
   }
 
   async function saveBookmark() {
     try {
-      const selectedFolder = folderId ? Number(folderId) : null;
+      const selectedFolder = editorFolderId ? Number(editorFolderId) : null;
       if (editId === null) {
         await invoke("bookmark_create", {
           title,
@@ -793,7 +794,8 @@
   async function removeFolder(id: number) {
     try {
       await invoke("bookmark_folder_delete", { id });
-      if (folderId === String(id)) folderId = "";
+      if (bookmarkFolderFilter === String(id)) bookmarkFolderFilter = "";
+      if (editorFolderId === String(id)) editorFolderId = "";
       await loadBookmarks();
     } catch (reason) {
       reportError(reason);
@@ -1056,10 +1058,10 @@
 
     <div class="library-columns">
       <aside class="folder-list">
-        <button class:chosen={!folderId} onclick={() => (folderId = "")}>All bookmarks</button>
+        <button class:chosen={!bookmarkFolderFilter} onclick={() => (bookmarkFolderFilter = "")}>All bookmarks</button>
         {#each folders as folder (folder.id)}
           <div class="folder-item">
-            <button class:chosen={folderId === String(folder.id)} onclick={() => (folderId = String(folder.id))}>
+            <button class:chosen={bookmarkFolderFilter === String(folder.id)} onclick={() => (bookmarkFolderFilter = String(folder.id))}>
               {folder.name}
             </button>
             <button class="quiet-button" aria-label={`Delete ${folder.name} folder`} onclick={() => void removeFolder(folder.id)}>×</button>
@@ -1077,7 +1079,7 @@
           <div class="editor-fields">
             <input bind:value={title} placeholder="Title" aria-label="Bookmark title" maxlength="512" required />
             <input bind:value={url} placeholder="https://example.com" aria-label="Bookmark URL" maxlength="4096" required />
-            <select bind:value={folderId} aria-label="Bookmark folder">
+            <select bind:value={editorFolderId} aria-label="Bookmark folder">
               <option value="">No folder</option>
               {#each folders as folder (folder.id)}<option value={String(folder.id)}>{folder.name}</option>{/each}
             </select>
