@@ -135,6 +135,7 @@
   let clearingData = $state(false);
   let confirmDangerousId = $state<number | null>(null);
   let downloadDirectory = $state("");
+  let savedDownloadDirectory = $state("");
   let askWhereToSave = $state(false);
   let importing = $state(false);
   let scriptEditId = $state<number | null>(null);
@@ -263,6 +264,7 @@
       downloads = items;
       downloadProgress = Object.fromEntries(progress.map((entry) => [entry.path, entry]));
       downloadDirectory = directory;
+      savedDownloadDirectory = directory;
       askWhereToSave = askPreference;
     } catch (reason) {
       reportError(reason);
@@ -927,11 +929,14 @@
   }
 
   async function updateDownloadDirectory() {
+    const previous = savedDownloadDirectory;
     try {
       downloadDirectory = await invoke<string>("set_download_directory", {
         path: downloadDirectory,
       });
+      savedDownloadDirectory = downloadDirectory;
     } catch (reason) {
+      downloadDirectory = previous;
       reportError(reason);
     }
   }
