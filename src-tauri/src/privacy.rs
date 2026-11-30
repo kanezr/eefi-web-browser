@@ -338,11 +338,40 @@ fn upgrade_http_url(request_url: &str) -> Option<String> {
     if url.scheme() != "http" {
         return None;
     }
+    if is_local_or_private_host(&url) {
+        return None;
+    }
     url.set_scheme("https").ok()?;
     if url.port() == Some(80) {
         url.set_port(None).ok()?;
     }
     Some(url.to_string())
+}
+
+fn is_local_or_private_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "local"
+                || host.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(host)) => {
+            let octets = host.octets();
+            octets[0] == 127
+                || octets[0] == 10
+                || octets[0] == 172 && (16..=31).contains(&octets[1])
+                || octets[0] == 192 && octets[1] == 168
+                || octets[0] == 169 && octets[1] == 254
+        }
+        Some(url::Host::Ipv6(host)) => {
+            host == std::net::Ipv6Addr::LOCALHOST
+                || (host.segments()[0] & 0xfe00) == 0xfc00
+                || (host.segments()[0] & 0xffc0) == 0xfe80
+        }
+        None => false,
+    }
 }
 
 #[tauri::command]
@@ -595,6 +624,29 @@ mod tests {
         assert_eq!(upgrade_http_url("https://example.com/path"), None);
         assert_eq!(upgrade_http_url("data:text/plain,hello"), None);
         assert_eq!(upgrade_http_url("not a url"), None);
+    }
+
+    #[test]
+    fn https_only_does_not_upgrade_local_or_private_hosts() {
+        for url in [
+            "http://localhost:1420/fixture",
+            "http://dev.localhost:3000/",
+            "http://server.local/",
+            "http://127.0.0.1:1420/",
+            "http://10.0.0.8/",
+            "http://172.16.0.8/",
+            "http://192.168.1.20/",
+            "http://169.254.10.20/",
+            "http://[::1]:1420/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+        ] {
+            assert_eq!(
+                upgrade_http_url(url),
+                None,
+                "HTTPS-only must preserve local URL {url}"
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,9 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Keep HTTPS-only mode from upgrading localhost, loopback, link-local, and
+  private-network hosts so local development servers and live-verification
+  fixtures continue to use HTTP.
 - Merge persisted site-permission grants with changes made while permissions are
   loading, preserving unrelated grants instead of discarding all persisted data.
 - Remove navigation-generation tracking entries when tabs are closed to prevent
