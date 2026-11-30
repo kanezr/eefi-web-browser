@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Give each staged update executable a unique nonce so concurrent installs
+  cannot collide or remove one another's in-progress downloads.
 - Remove the fixed five-minute total timeout for update downloads so large
   release assets can complete on slower connections; retain the connection
   timeout and strict size and digest validation.
