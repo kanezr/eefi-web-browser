@@ -324,7 +324,6 @@ async fn download_update(candidate: &UpdateCandidate, destination: &PathBuf) -> 
     let client = Client::builder()
         .user_agent(format!("Eefi-Browser/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| format!("could not configure update download: {error}"))?;
     let response = client

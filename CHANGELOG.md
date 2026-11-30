@@ -8,6 +8,9 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Remove the fixed five-minute total timeout for update downloads so large
+  release assets can complete on slower connections; retain the connection
+  timeout and strict size and digest validation.
 - Avoid guessing which download finished when multiple active records share a
   URL; URL-only completion now updates a record only when the match is unique.
 - Serialize SQLite schema migrations with an immediate write transaction and
