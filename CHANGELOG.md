@@ -6,6 +6,11 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ## [Unreleased]
 
+### Performance
+
+- Use tab mutation responses to update browser state without redundant
+  `list_tabs` IPC calls.
+
 ### Fixed
 
 - Await UI-thread download-control results asynchronously instead of blocking

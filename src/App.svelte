@@ -15,6 +15,7 @@
     groupId: string | null;
     sleeping: boolean;
   };
+  type TabStateSnapshot = { tabs: Tab[]; activeTabId: string | null };
   type TabGroup = { id: string; name: string; color: string };
 
   type PageEvent = {
@@ -110,6 +111,7 @@
   let findError = $state("");
   let findRequestId = 0;
   let tabSelectionRequest = 0;
+  let tabReorderRequest = 0;
   let suggestionTimer: number | undefined;
   let suggestionRequest = 0;
   let findTimer: number | undefined;
@@ -342,13 +344,11 @@
   async function closeTab(tabId: string) {
     try {
       if (findOpen && tabId === activeTabId) closeFind();
-      await invoke<Tab[]>("close_tab", { tabId });
-      tabs = await invoke<Tab[]>("list_tabs");
+      const state = await invoke<TabStateSnapshot>("close_tab", { tabId });
+      tabs = state.tabs;
+      activeTabId = state.activeTabId ?? tabs[0]?.id ?? "";
       loadingTabIds = loadingTabIds.filter((id) => tabs.some((tab) => tab.id === id));
       homeTabIds = homeTabIds.filter((id) => id !== tabId);
-      if (!tabs.some((tab) => tab.id === activeTabId)) {
-        activeTabId = tabs[0]?.id ?? "";
-      }
       if (activeTab?.url === "about:blank" && activeTabId && !homeTabIds.includes(activeTabId)) {
         homeTabIds = [...homeTabIds, activeTabId];
       }
@@ -380,12 +380,10 @@
         await invoke("set_page_content_visible", { visible: false });
         if (request !== tabSelectionRequest) return;
       }
-      await invoke("activate_tab", { tabId });
+      const state = await invoke<TabStateSnapshot>("activate_tab", { tabId });
       if (request !== tabSelectionRequest) return;
-      const currentTabs = await invoke<Tab[]>("list_tabs");
-      if (request !== tabSelectionRequest) return;
-      tabs = currentTabs;
-      activeTabId = tabId;
+      tabs = state.tabs;
+      activeTabId = state.activeTabId ?? tabId;
       address = showHome ? "" : tabs.find((tab) => tab.id === tabId)?.url ?? "";
       if (!managerView && !showHome) {
         await invoke("set_page_content_visible", { visible: true });
@@ -525,7 +523,7 @@
         showError("There are no recently closed tabs to reopen.");
         return;
       }
-      tabs = await invoke<Tab[]>("list_tabs");
+      tabs = [...tabs, tab];
       activeTabId = tab.id;
       const isHome = tab.url === "about:blank";
       homeTabIds = isHome
@@ -573,10 +571,9 @@
     if (!tabId) return;
     contextTabId = "";
     try {
-      await invoke<string>("detach_tab_to_new_window", { tabId });
-      tabs = await invoke<Tab[]>("list_tabs");
-      tabGroups = await invoke<TabGroup[]>("tab_groups_list");
-      activeTabId = await invoke<string | null>("active_tab_id") ?? tabs[0]?.id ?? "";
+      const state = await invoke<TabStateSnapshot>("detach_tab_to_new_window", { tabId });
+      tabs = state.tabs;
+      activeTabId = state.activeTabId ?? tabs[0]?.id ?? "";
       loadingTabIds = loadingTabIds.filter((id) => tabs.some((tab) => tab.id === id));
       homeTabIds = homeTabIds.filter((id) => tabs.some((tab) => tab.id === id));
       if (activeTab?.url === "about:blank" && activeTabId && !homeTabIds.includes(activeTabId)) {
@@ -848,7 +845,23 @@
     reordered.splice(to, 0, moved);
     tabs = reordered;
     dragTabId = "";
-    void invoke("reorder_tabs", { order: tabs.map((tab) => tab.id) }).catch(showError);
+    const request = ++tabReorderRequest;
+    void invoke<TabStateSnapshot>("reorder_tabs", {
+      order: tabs.map((tab) => tab.id),
+    })
+      .then((state) => {
+        const currentIds = new Set(tabs.map((tab) => tab.id));
+        if (
+          request === tabReorderRequest &&
+          state.tabs.length === tabs.length &&
+          state.tabs.every((tab) => currentIds.has(tab.id))
+        ) {
+          tabs = state.tabs;
+        }
+      })
+      .catch((error) => {
+        if (request === tabReorderRequest) showError(error);
+      });
   }
 
   onMount(() => {

@@ -333,6 +333,13 @@ pub struct TabInfo {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TabStateSnapshot {
+    pub tabs: Vec<TabInfo>,
+    pub active_tab_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TabGroup {
     pub id: String,
     pub name: String,
@@ -815,7 +822,7 @@ pub async fn detach_tab_to_new_window(
     download_location: State<'_, DownloadLocation>,
     adblock_service: State<'_, AdblockService>,
     privacy_service: State<'_, PrivacyService>,
-) -> Result<String, String> {
+) -> Result<TabStateSnapshot, String> {
     let source_state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -886,7 +893,7 @@ pub async fn detach_tab_to_new_window(
         }
     }
 
-    if let Err(error) = close_tab_for_state(
+    let snapshot = match close_tab_for_state(
         &app,
         &tab_id,
         &source_state,
@@ -896,10 +903,13 @@ pub async fn detach_tab_to_new_window(
         privacy_service.inner(),
         false,
     ) {
-        close_secondary_window(&app, window_states.inner(), &target_label);
-        return Err(error);
-    }
-    Ok(target_label)
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            close_secondary_window(&app, window_states.inner(), &target_label);
+            return Err(error);
+        }
+    };
+    Ok(snapshot)
 }
 
 fn close_secondary_window(app: &AppHandle, window_states: &BrowserWindowStates, label: &str) {
@@ -1760,6 +1770,17 @@ fn list_tabs_for_state(state: &BrowserState) -> Result<Vec<TabInfo>, String> {
         .lock()
         .map_err(|_| "browser tab state lock is poisoned".to_string())?;
     Ok(data.tabs.clone())
+}
+
+fn tab_state_snapshot_for_state(state: &BrowserState) -> Result<TabStateSnapshot, String> {
+    let data = state
+        .0
+        .lock()
+        .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+    Ok(TabStateSnapshot {
+        tabs: data.tabs.clone(),
+        active_tab_id: data.active_tab_id.clone(),
+    })
 }
 
 #[tauri::command]
@@ -3206,7 +3227,7 @@ pub async fn close_tab(
     download_location: State<'_, DownloadLocation>,
     adblock: State<'_, AdblockService>,
     privacy: State<'_, PrivacyService>,
-) -> Result<Vec<TabInfo>, String> {
+) -> Result<TabStateSnapshot, String> {
     let state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -3241,7 +3262,7 @@ fn close_tab_for_state(
     adblock: &AdblockService,
     privacy: &PrivacyService,
     should_remember_closed_tab: bool,
-) -> Result<Vec<TabInfo>, String> {
+) -> Result<TabStateSnapshot, String> {
     validate_tab_id(&tab_id)?;
     let _lifecycle_guard = state
         .1
@@ -3267,7 +3288,7 @@ fn close_tab_for_state(
             .map_err(|error| format!("could not close tab: {error}"))?;
     }
 
-    let (was_active, next_active, remaining, closed_tab) = {
+    let (was_active, next_active, closed_tab) = {
         let mut data = state
             .0
             .lock()
@@ -3287,12 +3308,7 @@ fn close_tab_for_state(
             data.active_tab_id = next.map(|tab| tab.id.clone());
         }
         data.revision = data.revision.saturating_add(1);
-        (
-            was_active,
-            data.active_tab_id.clone(),
-            data.tabs.clone(),
-            removed,
-        )
+        (was_active, data.active_tab_id.clone(), removed)
     };
     if should_remember_closed_tab {
         let mut data = state
@@ -3315,7 +3331,7 @@ fn close_tab_for_state(
         }
     }
     queue_session_save(app.clone(), state.clone());
-    Ok(remaining)
+    tab_state_snapshot_for_state(state)
 }
 
 fn remember_closed_tab(data: &mut BrowserData, tab: TabInfo) {
@@ -3363,7 +3379,7 @@ pub async fn activate_tab(
     download_location: State<'_, DownloadLocation>,
     adblock: State<'_, AdblockService>,
     privacy: State<'_, PrivacyService>,
-) -> Result<(), String> {
+) -> Result<TabStateSnapshot, String> {
     let state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -3382,7 +3398,8 @@ pub async fn activate_tab(
             &download_location,
             &adblock,
             &privacy,
-        )
+        )?;
+        tab_state_snapshot_for_state(&state)
     })
     .await
     .map_err(|error| format!("tab activation worker failed: {error}"))?
@@ -3395,7 +3412,7 @@ pub fn reorder_tabs(
     order: Vec<String>,
     normal_state: State<'_, BrowserState>,
     window_states: State<'_, BrowserWindowStates>,
-) -> Result<(), String> {
+) -> Result<TabStateSnapshot, String> {
     let state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -3426,8 +3443,9 @@ pub fn reorder_tabs(
     data.tabs = ordered;
     data.revision = data.revision.saturating_add(1);
     drop(data);
+    let snapshot = tab_state_snapshot_for_state(&state)?;
     queue_session_save(app, state);
-    Ok(())
+    Ok(snapshot)
 }
 
 #[tauri::command]
