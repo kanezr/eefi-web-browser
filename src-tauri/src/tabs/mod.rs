@@ -677,6 +677,7 @@ pub fn start_tab_sleep_monitor(
     normal_state: BrowserState,
     window_states: BrowserWindowStates,
     storage: StorageService,
+    adblock: AdblockService,
     policy: TabSleepPolicy,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -694,9 +695,6 @@ pub fn start_tab_sleep_monitor(
         loop {
             interval.tick().await;
             let timeout_seconds = policy.timeout_seconds();
-            if timeout_seconds == 0 {
-                continue;
-            }
             let mut states = vec![normal_state.clone()];
             match window_states.all() {
                 Ok(additional_states) => states.extend(additional_states),
@@ -704,6 +702,26 @@ pub fn start_tab_sleep_monitor(
                     eprintln!("could not inspect browser windows for sleeping tabs: {error}");
                     continue;
                 }
+            }
+            let mut active_hosts = HashSet::new();
+            let mut state_pruning_succeeded = true;
+            for state in &states {
+                match prune_tab_runtime_maps(state) {
+                    Ok(hosts) => active_hosts.extend(hosts),
+                    Err(error) => {
+                        eprintln!("could not prune browser tab runtime state: {error}");
+                        state_pruning_succeeded = false;
+                        break;
+                    }
+                }
+            }
+            if state_pruning_succeeded {
+                if let Err(error) = adblock.prune_blocked_counts(&active_hosts) {
+                    eprintln!("could not prune ad blocker counters: {error}");
+                }
+            }
+            if timeout_seconds == 0 {
+                continue;
             }
             let app_for_tick = app.clone();
             if let Err(error) = app.run_on_main_thread(move || {
@@ -716,6 +734,27 @@ pub fn start_tab_sleep_monitor(
             }
         }
     });
+}
+
+fn prune_tab_runtime_maps(state: &BrowserState) -> Result<HashSet<String>, String> {
+    let mut data = state
+        .0
+        .lock()
+        .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+    let active_tab_ids = data
+        .tabs
+        .iter()
+        .map(|tab| tab.id.clone())
+        .collect::<HashSet<_>>();
+    data.navigation_generations
+        .retain(|tab_id, _| active_tab_ids.contains(tab_id));
+    Ok(data
+        .tabs
+        .iter()
+        .filter_map(|tab| Url::parse(&tab.url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .filter_map(|url| url.host_str().map(str::to_ascii_lowercase))
+        .collect())
 }
 
 fn state_for_window(
@@ -4212,11 +4251,11 @@ fn emit_download_changed(app: &AppHandle) {
 mod tests {
     use super::{
         assign_tab_to_group, idle_tabs_past_timeout, is_page_webview_label,
-        parse_tab_sleep_timeout, persist_pending_session_save, remember_closed_tab,
-        remove_cancelled_download_file, restored_tab_id, rollback_tab_metadata, safe_session_url,
-        update_tab_url, validate_find_query, validate_group_details, validate_pdf_output_path,
-        validate_tab_sleep_timeout, BrowserData, BrowserState, TabGroup, TabInfo, TabSleepPolicy,
-        MAX_CLOSED_TABS,
+        parse_tab_sleep_timeout, persist_pending_session_save, prune_tab_runtime_maps,
+        remember_closed_tab, remove_cancelled_download_file, restored_tab_id,
+        rollback_tab_metadata, safe_session_url, update_tab_url, validate_find_query,
+        validate_group_details, validate_pdf_output_path, validate_tab_sleep_timeout, BrowserData,
+        BrowserState, TabGroup, TabInfo, TabSleepPolicy, MAX_CLOSED_TABS,
     };
     use std::{
         collections::{HashMap, HashSet},
@@ -4351,6 +4390,27 @@ mod tests {
             !data.navigation_generations.contains_key("2"),
             "closed tabs lose their navigation generation"
         );
+    }
+
+    #[test]
+    fn pruning_runtime_maps_retains_only_open_tab_generations_and_hosts() {
+        let state = BrowserState::default();
+        state
+            .initialize(tab("1"), Vec::new())
+            .expect("initialize browser state");
+        {
+            let mut data = state.0.lock().expect("lock browser state");
+            data.tabs[0].url = "https://open.example/".to_string();
+            data.navigation_generations.insert("1".to_string(), 5);
+            data.navigation_generations.insert("closed".to_string(), 3);
+        }
+
+        let active_hosts = prune_tab_runtime_maps(&state).expect("prune closed tab runtime state");
+
+        assert_eq!(active_hosts, HashSet::from(["open.example".to_string()]));
+        let data = state.0.lock().expect("lock browser state");
+        assert_eq!(data.navigation_generations.get("1"), Some(&5));
+        assert!(!data.navigation_generations.contains_key("closed"));
     }
 
     #[test]

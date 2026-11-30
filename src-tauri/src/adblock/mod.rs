@@ -560,6 +560,19 @@ impl AdblockService {
         })
     }
 
+    pub(crate) fn prune_blocked_counts(
+        &self,
+        active_hosts: &HashSet<String>,
+    ) -> Result<(), String> {
+        for shard in &self.0.blocked_counts {
+            shard
+                .lock()
+                .map_err(|_| "ad blocker counter lock is poisoned".to_string())?
+                .retain(|host, _| active_hosts.contains(host));
+        }
+        Ok(())
+    }
+
     fn set_filter_list_error(&self, error: Option<String>) -> Result<(), String> {
         *self
             .0
@@ -2962,6 +2975,39 @@ mod tests {
         assert_eq!(counts.len(), MAX_BLOCKED_COUNT_HOSTS_PER_SHARD);
         assert!(counts.contains_key("new.example"));
         assert_eq!(new_counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pruning_blocked_counts_keeps_only_hosts_of_open_tabs() {
+        let service = AdblockService::new();
+        for host in ["open.example", "closed.example"] {
+            let counter = blocked_counter(
+                &mut service.0.blocked_counts[blocked_count_shard(host)]
+                    .lock()
+                    .expect("lock blocked counter shard"),
+                host.to_string(),
+            );
+            counter.store(4, Ordering::Relaxed);
+        }
+
+        service
+            .prune_blocked_counts(&HashSet::from(["open.example".to_string()]))
+            .expect("prune closed hosts");
+
+        assert_eq!(
+            service
+                .status("open.example")
+                .expect("read open host status")
+                .blocked_count,
+            4
+        );
+        assert_eq!(
+            service
+                .status("closed.example")
+                .expect("read closed host status")
+                .blocked_count,
+            0
+        );
     }
 
     #[test]

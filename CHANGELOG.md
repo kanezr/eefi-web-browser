@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Performance
 
+- Prune blocked-host counters and stale navigation generations every sleep
+  monitor tick.
 - Load the Library UI on demand when opening a manager view.
 - Apply active webview position and size together with one bounds update during
   resize.

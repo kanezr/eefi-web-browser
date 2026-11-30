@@ -120,6 +120,7 @@ pub fn run() {
                 state.clone(),
                 app.state::<tabs::BrowserWindowStates>().inner().clone(),
                 storage.clone(),
+                adblock.clone(),
                 tab_sleep_policy,
             );
             let initial_tab = tabs::TabInfo {
