@@ -8,6 +8,9 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Cap per-host blocked-request counters in each ad-block shard, evicting an
+  existing entry when the shard reaches capacity to bound long-running memory
+  use.
 - Retry ad-block filter-refresh startup when custom configuration cannot be read
   or the HTTP client cannot be constructed, instead of permanently stopping
   background filter updates.

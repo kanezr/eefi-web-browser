@@ -90,6 +90,7 @@ const MAX_PROCEDURAL_COSMETIC_RULES: usize = 128;
 const MAX_PROCEDURAL_COSMETIC_SELECTOR_LENGTH: usize = 512;
 const MAX_PROCEDURAL_COSMETIC_TEXT_LENGTH: usize = 256;
 const BLOCKED_COUNT_SHARDS: usize = 16;
+const MAX_BLOCKED_COUNT_HOSTS_PER_SHARD: usize = 1024;
 static SCRIPTLET_RESOURCES: OnceLock<Vec<Resource>> = OnceLock::new();
 static FILTER_CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -103,6 +104,20 @@ fn blocked_count_shard(host: &str) -> usize {
     let mut hasher = DefaultHasher::new();
     host.hash(&mut hasher);
     hasher.finish() as usize % BLOCKED_COUNT_SHARDS
+}
+
+fn blocked_counter(counts: &mut HashMap<String, Arc<AtomicU64>>, host: String) -> Arc<AtomicU64> {
+    if let Some(counter) = counts.get(&host) {
+        return Arc::clone(counter);
+    }
+    if counts.len() >= MAX_BLOCKED_COUNT_HOSTS_PER_SHARD {
+        if let Some(evicted_host) = counts.keys().next().cloned() {
+            counts.remove(&evicted_host);
+        }
+    }
+    let counter = Arc::new(AtomicU64::new(0));
+    counts.insert(host, Arc::clone(&counter));
+    counter
 }
 
 const SHADOW_DOM_BOOTSTRAP: &str = r#"
@@ -485,11 +500,7 @@ impl AdblockService {
                 let mut counts = self.0.blocked_counts[blocked_count_shard(&source_host)]
                     .lock()
                     .map_err(|_| "ad blocker counter lock is poisoned".to_string())?;
-                Arc::clone(
-                    counts
-                        .entry(source_host)
-                        .or_insert_with(|| Arc::new(AtomicU64::new(0))),
-                )
+                blocked_counter(&mut counts, source_host)
             };
             let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 Some(count.saturating_add(1))
@@ -2826,6 +2837,27 @@ fn request_type_for_context(context: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_counter_maps_stay_bounded_as_hosts_accumulate() {
+        let mut counts = HashMap::new();
+        let existing = blocked_counter(&mut counts, "existing.example".to_string());
+        existing.store(7, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(
+            &existing,
+            &blocked_counter(&mut counts, "existing.example".to_string())
+        ));
+
+        for index in 0..MAX_BLOCKED_COUNT_HOSTS_PER_SHARD - 1 {
+            blocked_counter(&mut counts, format!("host-{index}.example"));
+        }
+        assert_eq!(counts.len(), MAX_BLOCKED_COUNT_HOSTS_PER_SHARD);
+
+        let new_counter = blocked_counter(&mut counts, "new.example".to_string());
+        assert_eq!(counts.len(), MAX_BLOCKED_COUNT_HOSTS_PER_SHARD);
+        assert!(counts.contains_key("new.example"));
+        assert_eq!(new_counter.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn ignores_non_cosmetic_webview_messages() {
