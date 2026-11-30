@@ -6,7 +6,6 @@
   import { ask, save } from "@tauri-apps/plugin-dialog";
   import { createResizeScheduler, loadBrowserBootstrap } from "./browser-runtime.mjs";
   import Home from "./Home.svelte";
-  import Library from "./Library.svelte";
 
   type Tab = {
     id: string;
@@ -44,6 +43,7 @@
     | "settings"
     | "extensions"
     | "tab-groups";
+  type LibraryComponentType = typeof import("./Library.svelte").default;
   type Bookmark = { id: number; title: string; url: string; onBar: boolean };
   type Suggestion = { title: string; url: string };
   type AdblockStatus = {
@@ -83,6 +83,8 @@
   let privateMode = $state(false);
   let bookmarksBar: Bookmark[] = $state([]);
   let managerView = $state<LibraryView | null>(null);
+  let LibraryComponent = $state<LibraryComponentType | undefined>(undefined);
+  let libraryLoadPromise: Promise<LibraryComponentType> | undefined;
   let browserMenuOpen = $state(false);
   let contextTabId = $state("");
   let contextMenuPosition = $state({ x: 0, y: 0 });
@@ -497,12 +499,29 @@
   async function openManager(view: LibraryView) {
     try {
       if (findOpen) closeFind();
+      await loadLibraryComponent();
       await invoke("set_page_content_visible", { visible: false });
       browserMenuOpen = false;
       managerView = view;
     } catch (error) {
       showError(error);
     }
+  }
+
+  function loadLibraryComponent() {
+    if (LibraryComponent) return Promise.resolve(LibraryComponent);
+    if (!libraryLoadPromise) {
+      libraryLoadPromise = import("./Library.svelte")
+        .then(({ default: component }) => {
+          LibraryComponent = component;
+          return component;
+        })
+        .catch((error: unknown) => {
+          libraryLoadPromise = undefined;
+          throw error;
+        });
+    }
+    return libraryLoadPromise;
   }
 
   function toggleBrowserMenu() {
@@ -1359,7 +1378,7 @@
 
   <div class="content" bind:this={contentArea} aria-label="Web page content">
     {#if managerView}
-      <Library
+      <LibraryComponent
         view={managerView}
         currentUrl={activeTab?.url ?? ""}
         currentTitle={activeTab?.title ?? ""}
