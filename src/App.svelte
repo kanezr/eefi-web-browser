@@ -88,6 +88,7 @@
   let contentArea: HTMLDivElement;
   let dragTabId = "";
   let isLoading = $state(false);
+  let loadingTabIds = $state<string[]>([]);
   let message = $state("");
   let isBookmarked = $state(false);
   let suggestions = $state<Suggestion[]>([]);
@@ -139,6 +140,15 @@
       if (activeTabId) showError(error);
     },
   });
+
+  function setTabLoading(tabId: string, loading: boolean) {
+    if (loading) {
+      if (!loadingTabIds.includes(tabId)) loadingTabIds = [...loadingTabIds, tabId];
+    } else {
+      loadingTabIds = loadingTabIds.filter((id) => id !== tabId);
+    }
+    if (tabId === activeTabId) isLoading = loading && !homeTabIds.includes(tabId);
+  }
 
   function hostForUrl(url: string) {
     try {
@@ -312,10 +322,10 @@
       const tab = await invoke<Tab>("create_tab");
       tabs = [...tabs, tab];
       activeTabId = tab.id;
+      setTabLoading(tab.id, false);
       await invoke("set_page_content_visible", { visible: false });
       homeTabIds = [...homeTabIds.filter((id) => id !== tab.id), tab.id];
       address = "";
-      isLoading = false;
       await Promise.all([
         refreshAdblockStatus(""),
         refreshBookmarkStatus(""),
@@ -333,6 +343,7 @@
       if (findOpen && tabId === activeTabId) closeFind();
       await invoke<Tab[]>("close_tab", { tabId });
       tabs = await invoke<Tab[]>("list_tabs");
+      loadingTabIds = loadingTabIds.filter((id) => tabs.some((tab) => tab.id === id));
       homeTabIds = homeTabIds.filter((id) => id !== tabId);
       if (!tabs.some((tab) => tab.id === activeTabId)) {
         activeTabId = tabs[0]?.id ?? "";
@@ -341,6 +352,7 @@
         homeTabIds = [...homeTabIds, activeTabId];
       }
       const activeIsHome = homeTabIds.includes(activeTabId) || activeTab?.url === "about:blank";
+      isLoading = !activeIsHome && loadingTabIds.includes(activeTabId);
       address = activeIsHome ? "" : activeTab?.url ?? "";
       await invoke("set_page_content_visible", {
         visible: !managerView && !activeIsHome,
@@ -372,7 +384,7 @@
       if (!managerView && !showHome) {
         await invoke("set_page_content_visible", { visible: true });
       }
-      isLoading = false;
+      isLoading = !showHome && loadingTabIds.includes(tabId);
       await refreshAdblockStatus(address);
       await refreshOnekoSettings(address);
       await refreshBookmarkStatus(address);
@@ -394,7 +406,7 @@
         await invoke("set_page_content_visible", { visible: true });
       }
       homeTabIds = homeTabIds.filter((id) => id !== tabId);
-      isLoading = true;
+      setTabLoading(tabId, true);
       message = "";
       const url = await invoke<string>("navigate", {
         tabId,
@@ -402,7 +414,7 @@
       });
       if (activeTabId === tabId) address = url;
     } catch (error) {
-      isLoading = false;
+      setTabLoading(tabId, false);
       showError(error);
     }
   }
@@ -510,7 +522,7 @@
         ? [...homeTabIds.filter((id) => id !== tab.id), tab.id]
         : homeTabIds.filter((id) => id !== tab.id);
       address = isHome ? "" : tab.url;
-      isLoading = !isHome;
+      setTabLoading(tab.id, !isHome);
       await invoke("set_page_content_visible", { visible: !isHome });
       await refreshAdblockStatus(address);
       await refreshOnekoSettings(address);
@@ -555,12 +567,13 @@
       tabs = await invoke<Tab[]>("list_tabs");
       tabGroups = await invoke<TabGroup[]>("tab_groups_list");
       activeTabId = await invoke<string | null>("active_tab_id") ?? tabs[0]?.id ?? "";
+      loadingTabIds = loadingTabIds.filter((id) => tabs.some((tab) => tab.id === id));
       homeTabIds = homeTabIds.filter((id) => tabs.some((tab) => tab.id === id));
       if (activeTab?.url === "about:blank" && activeTabId && !homeTabIds.includes(activeTabId)) {
         homeTabIds = [...homeTabIds, activeTabId];
       }
       address = homeTabIds.includes(activeTabId) ? "" : activeTab?.url ?? "";
-      isLoading = false;
+      isLoading = !homeTabIds.includes(activeTabId) && loadingTabIds.includes(activeTabId);
       await invoke("set_page_content_visible", {
         visible: !managerView && !homeTabIds.includes(activeTabId),
       });
@@ -606,22 +619,23 @@
   }
 
   async function runAction(action: "go_back" | "go_forward" | "reload" | "stop" | "go_home") {
-    if (!activeTabId) return;
+    const tabId = activeTabId;
+    if (!tabId) return;
     if (action === "go_home") {
       await showHomePage();
       return;
     }
     try {
       if (browserMenuOpen) await closeBrowserMenu();
-      if (homeTabIds.includes(activeTabId)) {
+      if (homeTabIds.includes(tabId)) {
         if (activeTab?.url === "about:blank") return;
-        homeTabIds = homeTabIds.filter((id) => id !== activeTabId);
+        homeTabIds = homeTabIds.filter((id) => id !== tabId);
         address = activeTab?.url ?? "";
         await invoke("set_page_content_visible", { visible: true });
       }
-      await invoke(action, { tabId: activeTabId });
-      if (action === "reload") isLoading = true;
-      if (action === "stop") isLoading = false;
+      await invoke(action, { tabId });
+      if (action === "reload") setTabLoading(tabId, true);
+      if (action === "stop") setTabLoading(tabId, false);
     } catch (error) {
       showError(error);
     }
@@ -846,9 +860,9 @@
           tabs = tabs.map((tab) =>
             tab.id === payload.tabId ? { ...tab, url: payload.url } : tab,
           );
+          setTabLoading(payload.tabId, payload.title !== "finished");
           if (payload.tabId === activeTabId) {
             address = payload.url === "about:blank" ? "" : payload.url;
-            isLoading = payload.title !== "finished";
             if (payload.title === "finished") {
               void refreshBookmarkStatus(payload.url);
               void refreshAdblockStatus(payload.url);

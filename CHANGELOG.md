@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Track loading state per tab so switching tabs preserves the spinner and Stop
+  action for in-progress navigation.
 - Refresh per-site ad-block and Oneko toolbar state after SPA URL changes.
 - Handle bookmark-bar refresh errors to avoid unhandled rejections.
 - Prevent older message timers from clearing newer notifications.
