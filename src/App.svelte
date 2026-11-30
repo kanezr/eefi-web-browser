@@ -745,10 +745,7 @@
       });
       if (!filePath) return;
       const savedPath = await invoke<string>("save_page_as_pdf", { tabId, filePath });
-      message = `PDF saved: ${savedPath}`;
-      window.setTimeout(() => {
-        if (message) message = "";
-      }, 5000);
+      showTemporaryMessage(`PDF saved: ${savedPath}`);
     } catch (error) {
       showError(error);
     }
@@ -770,9 +767,13 @@
   }
 
   function showError(error: unknown) {
-    message = error instanceof Error ? error.message : String(error);
+    showTemporaryMessage(error instanceof Error ? error.message : String(error));
+  }
+
+  function showTemporaryMessage(value: string) {
+    message = value;
     window.setTimeout(() => {
-      if (message) message = "";
+      if (message === value) message = "";
     }, 5000);
   }
 
