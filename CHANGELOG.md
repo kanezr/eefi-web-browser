@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Serialize tab closing with the sleep monitor to prevent closing a tab while
+  it is being discarded.
 - Roll back failed Oneko settings saves so the shared SQLite connection does
   not remain in an open transaction.
 - Match cosmetic document-start scripts against HTTPS URLs after HTTPS-only

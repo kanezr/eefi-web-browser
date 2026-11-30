@@ -3242,6 +3242,11 @@ fn close_tab_for_state(
     should_remember_closed_tab: bool,
 ) -> Result<Vec<TabInfo>, String> {
     validate_tab_id(&tab_id)?;
+    let _lifecycle_guard = state
+        .1
+        .tab_lifecycle_lock
+        .lock()
+        .map_err(|_| "browser tab lifecycle lock is poisoned".to_string())?;
     let (was_active, was_sleeping, next_active, remaining, closed_tab) = {
         let mut data = state
             .0
@@ -3286,7 +3291,7 @@ fn close_tab_for_state(
     }
     if was_active {
         if let Some(next_id) = next_active {
-            activate_tab_internal(
+            activate_tab_with_lifecycle_lock(
                 app,
                 &next_id,
                 state,
@@ -3780,12 +3785,32 @@ fn activate_tab_internal(
     adblock_service: &AdblockService,
     privacy_service: &PrivacyService,
 ) -> Result<(), String> {
-    validate_tab_id(tab_id)?;
     let _lifecycle_guard = state
         .1
         .tab_lifecycle_lock
         .lock()
         .map_err(|_| "browser tab lifecycle lock is poisoned".to_string())?;
+    activate_tab_with_lifecycle_lock(
+        app,
+        tab_id,
+        state,
+        storage,
+        download_location,
+        adblock_service,
+        privacy_service,
+    )
+}
+
+fn activate_tab_with_lifecycle_lock(
+    app: &AppHandle,
+    tab_id: &str,
+    state: &BrowserState,
+    storage: &StorageService,
+    download_location: &DownloadLocation,
+    adblock_service: &AdblockService,
+    privacy_service: &PrivacyService,
+) -> Result<(), String> {
+    validate_tab_id(tab_id)?;
     let (should_wake, saved_tab) = {
         let data = state
             .0
