@@ -888,6 +888,8 @@
             if (payload.tabId === activeTabId && previousUrl !== payload.url) {
               address = payload.url;
               void refreshBookmarkStatus(payload.url);
+              void refreshAdblockStatus(payload.url);
+              void refreshOnekoSettings(payload.url);
             }
           },
         );

@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Refresh per-site ad-block and Oneko toolbar state after SPA URL changes.
 - Handle bookmark-bar refresh errors to avoid unhandled rejections.
 - Prevent older message timers from clearing newer notifications.
 - Clear the tab drag source when dragging ends to prevent stale tab reordering.
