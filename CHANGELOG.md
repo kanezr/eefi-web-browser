@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Cancel pending omnibox suggestion work when the browser component is
+  destroyed.
 - Restore the previously saved download directory when changing it fails.
 - Make Ctrl+F5 bypass the WebView2 cache while F5 remains a regular reload.
 - Track loading state per tab so switching tabs preserves the spinner and Stop

@@ -1057,6 +1057,9 @@
 
     return () => {
       disposed = true;
+      if (suggestionTimer !== undefined) window.clearTimeout(suggestionTimer);
+      suggestionTimer = undefined;
+      suggestionRequest++;
       unlistenNavigation?.();
       unlistenTitle?.();
       unlistenTabSleep?.();
