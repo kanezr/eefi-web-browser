@@ -8,6 +8,9 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Skip malformed procedural cosmetic rules individually so they do not prevent
+  other hide rules, supported cosmetic actions, or scriptlets from being
+  included in the page script.
 - Cap per-host blocked-request counters in each ad-block shard, evicting an
   existing entry when the shard reaches capacity to bound long-running memory
   use.

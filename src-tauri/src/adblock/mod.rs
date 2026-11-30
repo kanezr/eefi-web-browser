@@ -763,21 +763,8 @@ impl AdblockService {
             .read()
             .map_err(|_| "ad blocker engine lock is poisoned".to_string())?
             .url_cosmetic_resources(page_url);
-        let mut procedural_candidates =
-            resources.procedural_actions.into_iter().collect::<Vec<_>>();
-        procedural_candidates.sort_unstable();
-        let procedural_actions = procedural_candidates
-            .into_iter()
-            .take(MAX_PROCEDURAL_COSMETIC_RULES * 4)
-            .map(|rule| {
-                serde_json::from_str::<ProceduralOrActionFilter>(&rule)
-                    .map_err(|error| format!("invalid procedural cosmetic rule: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter_map(supported_procedural_action)
-            .take(MAX_PROCEDURAL_COSMETIC_RULES)
-            .collect::<Vec<_>>();
+        let procedural_actions =
+            parse_procedural_actions(resources.procedural_actions.into_iter().collect::<Vec<_>>());
         if resources.hide_selectors.is_empty()
             && resources.injected_script.is_empty()
             && procedural_actions.is_empty()
@@ -901,6 +888,25 @@ fn supported_procedural_action(rule: ProceduralOrActionFilter) -> Option<Procedu
         has_text,
         action: rule.action,
     })
+}
+
+fn parse_procedural_actions(mut candidates: Vec<String>) -> Vec<ProceduralCosmeticRule> {
+    candidates.sort_unstable();
+    candidates
+        .into_iter()
+        .take(MAX_PROCEDURAL_COSMETIC_RULES * 4)
+        .filter_map(
+            |rule| match serde_json::from_str::<ProceduralOrActionFilter>(&rule) {
+                Ok(rule) => Some(rule),
+                Err(error) => {
+                    eprintln!("ignored invalid procedural cosmetic rule: {error}");
+                    None
+                }
+            },
+        )
+        .filter_map(supported_procedural_action)
+        .take(MAX_PROCEDURAL_COSMETIC_RULES)
+        .collect()
 }
 
 fn split_text_pseudo(selector: &str) -> Option<(String, Vec<String>)> {
@@ -3162,6 +3168,19 @@ mod tests {
         assert!(!script.contains("/sponsored/i"));
         assert!(script.contains("requestAnimationFrame"));
         assert!(!script.contains("__EEFI_RULES__"));
+    }
+
+    #[test]
+    fn invalid_procedural_rule_does_not_discard_valid_rules() {
+        let resources = build_engine("news.example.test##.ad:has-text(Sponsored):remove()")
+            .url_cosmetic_resources("https://news.example.test/article");
+        let mut candidates = resources.procedural_actions.into_iter().collect::<Vec<_>>();
+        candidates.push("{invalid json".to_string());
+
+        let actions = parse_procedural_actions(candidates);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].selector, ".ad");
+        assert_eq!(actions[0].has_text, ["Sponsored"]);
     }
 
     #[test]
