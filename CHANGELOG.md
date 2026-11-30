@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Make Ctrl+F5 bypass the WebView2 cache while F5 remains a regular reload.
 - Track loading state per tab so switching tabs preserves the spinner and Stop
   action for in-progress navigation.
 - Refresh per-site ad-block and Oneko toolbar state after SPA URL changes.

@@ -143,6 +143,7 @@ pub fn run() {
             tabs::go_back,
             tabs::go_forward,
             tabs::reload,
+            tabs::hard_reload,
             tabs::stop,
             tabs::go_home,
             tabs::resize_active_view,

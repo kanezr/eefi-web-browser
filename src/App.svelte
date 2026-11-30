@@ -618,7 +618,7 @@
     }
   }
 
-  async function runAction(action: "go_back" | "go_forward" | "reload" | "stop" | "go_home") {
+  async function runAction(action: "go_back" | "go_forward" | "reload" | "hard_reload" | "stop" | "go_home") {
     const tabId = activeTabId;
     if (!tabId) return;
     if (action === "go_home") {
@@ -634,7 +634,7 @@
         await invoke("set_page_content_visible", { visible: true });
       }
       await invoke(action, { tabId });
-      if (action === "reload") setTabLoading(tabId, true);
+      if (action === "reload" || action === "hard_reload") setTabLoading(tabId, true);
       if (action === "stop") setTabLoading(tabId, false);
     } catch (error) {
       showError(error);
@@ -1036,7 +1036,7 @@
         void runAction("go_forward");
       } else if (event.key === "F5") {
         event.preventDefault();
-        void runAction("reload");
+        void runAction(event.ctrlKey ? "hard_reload" : "reload");
       } else if (event.key === "F12") {
         event.preventDefault();
         void toggleDevtools();

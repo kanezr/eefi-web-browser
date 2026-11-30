@@ -3497,6 +3497,73 @@ pub fn reload(
 }
 
 #[tauri::command]
+pub fn hard_reload(
+    app: AppHandle,
+    webview: Webview<Wry>,
+    tab_id: String,
+    normal_state: State<'_, BrowserState>,
+    window_states: State<'_, BrowserWindowStates>,
+) -> Result<(), String> {
+    let state = state_for_window(
+        webview.window().label(),
+        normal_state.inner(),
+        window_states.inner(),
+    )?;
+    let view = get_tab_view(&app, &tab_id, &state)?;
+
+    #[cfg(windows)]
+    {
+        use std::sync::mpsc;
+
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows::core::HSTRING;
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        view.with_webview(move |platform| {
+            let callback_sender = sender.clone();
+            let dispatch_result = (|| -> Result<(), String> {
+                unsafe {
+                    let core = platform
+                        .controller()
+                        .CoreWebView2()
+                        .map_err(|error| format!("could not access WebView2: {error}"))?;
+                    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        move |result, _| {
+                            let result =
+                                result.map_err(|error| format!("hard reload failed: {error}"));
+                            if callback_sender.send(result).is_err() {
+                                eprintln!("could not receive hard reload result");
+                            }
+                            Ok(())
+                        },
+                    ));
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.reload"),
+                        &HSTRING::from(r#"{"ignoreCache":true}"#),
+                        &handler,
+                    )
+                    .map_err(|error| format!("could not start hard reload: {error}"))
+                }
+            })();
+            if let Err(error) = dispatch_result {
+                let _ = sender.send(Err(error));
+            }
+        })
+        .map_err(|error| format!("could not access browser webview: {error}"))?;
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("timed out waiting for hard reload: {error}"))??;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = view;
+        Err("Hard reload is supported only on Windows WebView2.".to_string())
+    }
+}
+
+#[tauri::command]
 pub fn stop(
     app: AppHandle,
     webview: Webview<Wry>,
