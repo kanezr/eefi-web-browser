@@ -221,9 +221,13 @@ pub async fn download_control(
         return Err("Download is no longer active.".to_string());
     }
     if action == "pause" {
-        runtime.set_paused(&download.path, true)?;
+        if let Err(error) = runtime.set_paused(&download.path, true) {
+            eprintln!("could not update paused state after pausing download: {error}");
+        }
     } else if action == "resume" {
-        runtime.set_paused(&download.path, false)?;
+        if let Err(error) = runtime.set_paused(&download.path, false) {
+            eprintln!("could not update paused state after resuming download: {error}");
+        }
     }
     Ok(())
 }

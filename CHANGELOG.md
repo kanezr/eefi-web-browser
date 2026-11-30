@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Treat download pause-state tracking as best-effort after the native control
+  action succeeds.
 - Reject oversized history URLs before attempting to persist them.
 - Require downloads to be complete before opening or revealing their files.
 - Skip invalid persisted user-script rows so one bad entry does not block the
