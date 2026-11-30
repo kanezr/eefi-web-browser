@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Preserve custom ad-block filter configuration saves that race with startup
+  preference restoration instead of replacing them with stale database values.
 - Keep HTTPS-only mode from upgrading localhost, loopback, link-local, and
   private-network hosts so local development servers and live-verification
   fixtures continue to use HTTP.

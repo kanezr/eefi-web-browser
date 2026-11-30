@@ -354,6 +354,7 @@ struct AdblockInner {
     preference_lock: Mutex<()>,
     global_preference_changed: AtomicBool,
     modified_sites: Mutex<std::collections::HashSet<String>>,
+    custom_filter_config_changed: AtomicBool,
     preferences_loaded: AtomicBool,
 }
 
@@ -425,6 +426,7 @@ impl AdblockService {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }))
     }
@@ -598,11 +600,19 @@ impl AdblockService {
     }
 
     fn set_custom_filter_config(&self, config: CustomFilterConfig) -> Result<(), String> {
+        let _guard = self
+            .0
+            .preference_lock
+            .lock()
+            .map_err(|_| "ad blocker preference lock is poisoned".to_string())?;
         *self
             .0
             .custom_filter_config
             .write()
             .map_err(|_| "custom filter settings lock is poisoned".to_string())? = config;
+        self.0
+            .custom_filter_config_changed
+            .store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -690,12 +700,14 @@ impl AdblockService {
                 .into_iter()
                 .filter(|host| !modified_sites.contains(host)),
         );
-        *self
-            .0
-            .custom_filter_config
-            .write()
-            .map_err(|_| "custom filter settings lock is poisoned".to_string())? =
-            custom_filter_config;
+        if !self.0.custom_filter_config_changed.load(Ordering::Relaxed) {
+            *self
+                .0
+                .custom_filter_config
+                .write()
+                .map_err(|_| "custom filter settings lock is poisoned".to_string())? =
+                custom_filter_config;
+        }
         self.0.preferences_loaded.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -2863,6 +2875,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
 
@@ -3087,6 +3100,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
 
@@ -3136,6 +3150,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
         let registry = std::rc::Rc::new(std::cell::RefCell::new(CosmeticScriptRegistry::default()));
@@ -3206,6 +3221,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
 
@@ -3291,6 +3307,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
         service
@@ -3333,20 +3350,37 @@ mod tests {
         service
             .set_site_allowed("local.example.test", true)
             .expect("allow local site");
+        let live_config = CustomFilterConfig {
+            list_urls: vec!["https://live.example.test/list.txt".to_string()],
+            user_rules: "||live-rule.example.test^".to_string(),
+        };
+        service
+            .set_custom_filter_config(live_config.clone())
+            .expect("preserve custom filter save");
         let persisted_sites = [
             "override.example.test".to_string(),
             "saved.example.test".to_string(),
         ]
         .into_iter()
         .collect();
+        let persisted_config = CustomFilterConfig {
+            list_urls: vec!["https://stale.example.test/list.txt".to_string()],
+            user_rules: "||stale-rule.example.test^".to_string(),
+        };
         service
-            .restore_preferences(true, persisted_sites, CustomFilterConfig::default())
+            .restore_preferences(true, persisted_sites, persisted_config)
             .expect("restore stale preferences");
         assert!(!service.0.enabled.load(Ordering::Relaxed));
         let sites = service.0.allowed_sites.read().expect("allowlist lock");
         assert!(sites.contains("local.example.test"));
         assert!(sites.contains("saved.example.test"));
         assert!(!sites.contains("override.example.test"));
+        assert_eq!(
+            service
+                .custom_filter_config()
+                .expect("read custom filter config"),
+            live_config
+        );
     }
 
     #[test]
