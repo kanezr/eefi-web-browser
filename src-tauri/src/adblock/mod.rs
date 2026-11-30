@@ -1204,14 +1204,16 @@ pub fn start_filter_updates(service: AdblockService, directory: PathBuf, storage
             eprintln!("could not load ad blocker preferences: {error}");
         }
 
-        let custom_filter_config = match service.custom_filter_config() {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("could not read custom filter configuration: {error}");
-                if let Err(status_error) = service.set_filter_list_error(Some(error)) {
-                    eprintln!("could not record ad blocker filter status: {status_error}");
+        let custom_filter_config = loop {
+            match service.custom_filter_config() {
+                Ok(config) => break config,
+                Err(error) => {
+                    eprintln!("could not read custom filter configuration: {error}");
+                    if let Err(status_error) = service.set_filter_list_error(Some(error)) {
+                        eprintln!("could not record ad blocker filter status: {status_error}");
+                    }
+                    tokio::time::sleep(FILTER_RETRY_INTERVAL).await;
                 }
-                return;
             }
         };
         let _cache_guard = service.0.filter_refresh_lock.lock().await;
@@ -1246,19 +1248,26 @@ pub fn start_filter_updates(service: AdblockService, directory: PathBuf, storage
         }
         drop(_cache_guard);
 
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-        {
-            Ok(client) => client,
-            Err(error) => {
-                eprintln!("could not create ad blocker update client: {error}");
-                if let Err(status_error) = service.set_filter_list_error(Some(error.to_string())) {
-                    eprintln!("could not record ad blocker filter status: {status_error}");
+        let client = loop {
+            match reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+            {
+                Ok(client) => break client,
+                Err(error) => {
+                    eprintln!("could not create ad blocker update client: {error}");
+                    if let Err(status_error) =
+                        service.set_filter_list_error(Some(error.to_string()))
+                    {
+                        eprintln!("could not record ad blocker filter status: {status_error}");
+                    }
+                    tokio::time::sleep(FILTER_RETRY_INTERVAL).await;
                 }
-                return;
             }
         };
+        if let Err(error) = service.set_filter_list_error(None) {
+            eprintln!("could not clear ad blocker filter status: {error}");
+        }
 
         loop {
             let mut retry_interval = FILTER_UPDATE_INTERVAL;

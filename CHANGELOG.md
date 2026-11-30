@@ -8,6 +8,9 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Retry ad-block filter-refresh startup when custom configuration cannot be read
+  or the HTTP client cannot be constructed, instead of permanently stopping
+  background filter updates.
 - Preserve custom ad-block filter configuration saves that race with startup
   preference restoration instead of replacing them with stale database values.
 - Keep HTTPS-only mode from upgrading localhost, loopback, link-local, and
