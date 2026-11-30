@@ -2018,7 +2018,10 @@ fn load_preferences(
     let enabled = match enabled_value.as_deref() {
         None | Some("true") => true,
         Some("false") => false,
-        Some(_) => return Err("stored ad blocker preference is invalid".to_string()),
+        Some(_) => {
+            eprintln!("stored ad blocker preference is invalid; defaulting to true");
+            true
+        }
     };
     let mut statement = connection
         .prepare("SELECT host FROM site_permissions WHERE adblock_allowed = 1")
@@ -2028,14 +2031,18 @@ fn load_preferences(
         .map_err(|error| format!("could not read ad blocker allowlist: {error}"))?
         .collect::<Result<std::collections::HashSet<_>, _>>()
         .map_err(|error| format!("could not decode ad blocker allowlist: {error}"))?;
-    let list_urls = load_filter_setting(connection, "adblock.custom_list_urls")?
-        .map(|value| {
-            serde_json::from_str::<Vec<String>>(&value).map_err(|error| {
-                format!("stored custom filter list configuration is invalid: {error}")
-            })
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let list_urls = match load_filter_setting(connection, "adblock.custom_list_urls")? {
+        Some(value) => match serde_json::from_str::<Vec<String>>(&value) {
+            Ok(list_urls) => list_urls,
+            Err(error) => {
+                eprintln!(
+                    "stored custom filter list configuration is invalid: {error}; defaulting to an empty list"
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let user_rules = load_filter_setting(connection, "adblock.user_rules")?.unwrap_or_default();
     let custom_filter_config = validate_custom_filter_config(list_urls, user_rules)?;
     Ok((enabled, allowed_sites, custom_filter_config))
@@ -3528,6 +3535,31 @@ mod tests {
         assert!(normalize_host("example.test").is_ok());
         assert!(normalize_host("https://example.test/").is_err());
         assert!(normalize_host("example.test:8443").is_err());
+    }
+
+    #[test]
+    fn invalid_persisted_preferences_fall_back_to_defaults() {
+        let connection = Connection::open_in_memory().expect("open in-memory database");
+        connection
+            .execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE site_permissions (host TEXT, adblock_allowed INTEGER);",
+            )
+            .expect("create preference tables");
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES
+                 ('adblock.enabled', 'invalid'),
+                 ('adblock.custom_list_urls', '{malformed json');",
+                [],
+            )
+            .expect("save invalid preferences");
+
+        let (enabled, allowed_sites, config) =
+            load_preferences(&connection).expect("load preferences with invalid values");
+        assert!(enabled);
+        assert!(allowed_sites.is_empty());
+        assert_eq!(config, CustomFilterConfig::default());
     }
 
     #[test]

@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Log and default corrupt ad-block enabled and custom-list settings instead of
+  blocking ad-block preference commands.
 - Default corrupt privacy boolean settings to disabled and log the invalid
   setting so they do not block privacy commands or clear-on-exit.
 - Cancel pending omnibox suggestion work when the browser component is
