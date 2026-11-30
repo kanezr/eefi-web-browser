@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Treat cache files with future modification times as stale so clock skew does
+  not suppress ad-block filter refreshes.
 - Skip malformed procedural cosmetic rules individually so they do not prevent
   other hide rules, supported cosmetic actions, or scriptlets from being
   included in the page script.

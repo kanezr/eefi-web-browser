@@ -1894,7 +1894,7 @@ fn filter_cache_is_stale(
         let modified = metadata
             .modified()
             .map_err(|error| format!("could not read {filename} modification time: {error}"))?;
-        if now.duration_since(modified).unwrap_or_default() >= FILTER_UPDATE_INTERVAL {
+        if cache_entry_is_stale(now, modified) {
             return Ok(true);
         }
     }
@@ -1917,11 +1917,18 @@ fn filter_cache_is_stale(
         let modified = metadata.modified().map_err(|error| {
             format!("could not read custom filter cache modification time: {error}")
         })?;
-        if now.duration_since(modified).unwrap_or_default() >= FILTER_UPDATE_INTERVAL {
+        if cache_entry_is_stale(now, modified) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn cache_entry_is_stale(now: SystemTime, modified: SystemTime) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age >= FILTER_UPDATE_INTERVAL,
+        Err(_) => true,
+    }
 }
 
 fn load_preferences(
@@ -3539,6 +3546,18 @@ mod tests {
             filter_cache_is_stale(directory.path(), &CustomFilterConfig::default())
                 .expect("detect invalid cached list")
         );
+    }
+
+    #[test]
+    fn future_cache_mtime_is_stale() {
+        let now = SystemTime::now();
+
+        assert!(cache_entry_is_stale(now, now + Duration::from_secs(1)));
+        assert!(!cache_entry_is_stale(
+            now,
+            now - FILTER_UPDATE_INTERVAL + Duration::from_secs(1)
+        ));
+        assert!(cache_entry_is_stale(now, now - FILTER_UPDATE_INTERVAL));
     }
 
     #[test]
