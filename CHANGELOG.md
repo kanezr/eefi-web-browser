@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Await UI-thread download-control results asynchronously instead of blocking
+  Tokio workers on synchronous channels.
 - Ignore stale tab-selection responses so rapid clicks keep the browser chrome
   aligned with the latest selection.
 - Keep tab state intact when closing its webview fails.

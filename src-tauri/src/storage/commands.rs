@@ -217,7 +217,7 @@ pub async fn download_control(
     if download.status != "downloading" {
         return Err("Only active downloads can be controlled.".to_string());
     }
-    if !crate::tabs::control_download_operation(&app, &runtime, &download.path, &action)? {
+    if !crate::tabs::control_download_operation(&app, &runtime, &download.path, &action).await? {
         return Err("Download is no longer active.".to_string());
     }
     if action == "pause" {

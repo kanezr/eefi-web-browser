@@ -150,7 +150,7 @@ fn resolve_download_prompt_on_current_thread(
     apply_result.and(cancel_result).and(complete_result)
 }
 
-pub fn control_download_operation(
+pub async fn control_download_operation(
     app: &AppHandle,
     runtime: &DownloadRuntime,
     path: &str,
@@ -176,7 +176,7 @@ pub fn control_download_operation(
             }
         };
         let action = action.to_string();
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         if let Err(error) = page.with_webview(move |_| {
             let result = DOWNLOAD_OPERATIONS.with(|operations| {
                 let operations = operations.borrow();
@@ -205,7 +205,7 @@ pub fn control_download_operation(
             clear_cancel_marker();
             return Err(format!("could not schedule download control: {error}"));
         }
-        let result = match receiver.recv() {
+        let result = match receiver.await {
             Ok(result) => result,
             Err(error) => {
                 clear_cancel_marker();
@@ -228,7 +228,7 @@ pub fn control_download_operation(
     }
 }
 
-pub fn resolve_download_prompt(
+pub async fn resolve_download_prompt(
     app: &AppHandle,
     runtime: &DownloadRuntime,
     id: &str,
@@ -242,7 +242,7 @@ pub fn resolve_download_prompt(
             .ok_or_else(|| "The download's browser tab is no longer available.".to_string())?;
         let runtime = runtime.clone();
         let id = id.to_string();
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         page.with_webview(move |_| {
             let result = resolve_download_prompt_on_current_thread(&runtime, &id, path);
             if sender.send(result).is_err() {
@@ -251,7 +251,7 @@ pub fn resolve_download_prompt(
         })
         .map_err(|error| format!("could not schedule download save prompt: {error}"))?;
         receiver
-            .recv()
+            .await
             .map_err(|error| format!("could not receive download save prompt result: {error}"))?
     }
 
@@ -1559,7 +1559,7 @@ pub async fn resolve_download_save_path(
     let prompt = runtime.prompt_info(&prompt_id)?;
     if let Some(path) = path.as_deref() {
         if path.len() > 4096 || !Path::new(path).is_absolute() {
-            resolve_download_prompt(&app, &runtime, &prompt_id, None)?;
+            resolve_download_prompt(&app, &runtime, &prompt_id, None).await?;
             return Err("The selected download location is invalid.".to_string());
         }
         if !prompt.is_private {
@@ -1571,7 +1571,8 @@ pub async fn resolve_download_save_path(
                 })
                 .await
             {
-                if let Err(cancel_error) = resolve_download_prompt(&app, &runtime, &prompt_id, None)
+                if let Err(cancel_error) =
+                    resolve_download_prompt(&app, &runtime, &prompt_id, None).await
                 {
                     eprintln!(
                         "could not cancel download after saving its record failed: {cancel_error}"
@@ -1582,7 +1583,7 @@ pub async fn resolve_download_save_path(
         }
     }
 
-    resolve_download_prompt(&app, &runtime, &prompt_id, path.clone())?;
+    resolve_download_prompt(&app, &runtime, &prompt_id, path.clone()).await?;
     if path.is_some() && !prompt.is_private {
         emit_download_changed(&app);
     }
