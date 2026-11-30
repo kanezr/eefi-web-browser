@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Keep tab state intact when closing its webview fails.
 - Serialize tab closing with the sleep monitor to prevent closing a tab while
   it is being discarded.
 - Roll back failed Oneko settings saves so the shared SQLite connection does

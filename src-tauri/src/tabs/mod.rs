@@ -3247,7 +3247,26 @@ fn close_tab_for_state(
         .tab_lifecycle_lock
         .lock()
         .map_err(|_| "browser tab lifecycle lock is poisoned".to_string())?;
-    let (was_active, was_sleeping, next_active, remaining, closed_tab) = {
+    let was_sleeping = {
+        let data = state
+            .0
+            .lock()
+            .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+        data.tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.sleeping)
+            .ok_or_else(|| "tab does not exist".to_string())?
+    };
+    if !was_sleeping {
+        let view = app
+            .get_webview(&state.page_label(&tab_id))
+            .ok_or_else(|| "tab webview does not exist".to_string())?;
+        view.close()
+            .map_err(|error| format!("could not close tab: {error}"))?;
+    }
+
+    let (was_active, next_active, remaining, closed_tab) = {
         let mut data = state
             .0
             .lock()
@@ -3269,19 +3288,11 @@ fn close_tab_for_state(
         data.revision = data.revision.saturating_add(1);
         (
             was_active,
-            removed.sleeping,
             data.active_tab_id.clone(),
             data.tabs.clone(),
             removed,
         )
     };
-    if !was_sleeping {
-        let view = app
-            .get_webview(&state.page_label(&tab_id))
-            .ok_or_else(|| "tab webview does not exist".to_string())?;
-        view.close()
-            .map_err(|error| format!("could not close tab: {error}"))?;
-    }
     if should_remember_closed_tab {
         let mut data = state
             .0
