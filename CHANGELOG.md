@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Reject oversized history URLs before attempting to persist them.
 - Require downloads to be complete before opening or revealing their files.
 - Skip invalid persisted user-script rows so one bad entry does not block the
   script listing or page injection.

@@ -501,6 +501,24 @@ mod tests {
     }
 
     #[test]
+    fn history_rejects_urls_over_the_schema_limit() {
+        let (_directory, connection) = test_connection();
+        let prefix = "https://example.com/";
+        let at_limit = format!("{prefix}{}", "a".repeat(4096 - prefix.len()));
+        record_history(&connection, &at_limit, "Maximum URL", 1_700_000_000)
+            .expect("record URL at schema limit");
+        let over_limit = format!("{at_limit}a");
+
+        assert_eq!(
+            record_history(&connection, &over_limit, "Long URL", 1_700_000_001).unwrap_err(),
+            "History URL is too long."
+        );
+        let history = list_history(&connection, None, 100).expect("list history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].url, at_limit);
+    }
+
+    #[test]
     fn download_state_and_session_are_persisted() {
         let (_directory, connection) = test_connection();
         let download_id = insert_download(
