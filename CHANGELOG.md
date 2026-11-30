@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Require downloads to be complete before opening or revealing their files.
 - Skip invalid persisted user-script rows so one bad entry does not block the
   script listing or page injection.
 - Sweep stale updater helper and staged executable files at launch, while
