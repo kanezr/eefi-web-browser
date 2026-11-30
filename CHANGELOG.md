@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Ignore stale tab-selection responses so rapid clicks keep the browser chrome
+  aligned with the latest selection.
 - Keep tab state intact when closing its webview fails.
 - Serialize tab closing with the sleep monitor to prevent closing a tab while
   it is being discarded.

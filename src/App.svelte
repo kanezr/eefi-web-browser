@@ -109,6 +109,7 @@
   let findActiveMatchIndex = $state(-1);
   let findError = $state("");
   let findRequestId = 0;
+  let tabSelectionRequest = 0;
   let suggestionTimer: number | undefined;
   let suggestionRequest = 0;
   let findTimer: number | undefined;
@@ -367,6 +368,7 @@
   }
 
   async function selectTab(tabId: string) {
+    const request = ++tabSelectionRequest;
     try {
       if (findOpen && tabId !== activeTabId) closeFind();
       const target = tabs.find((tab) => tab.id === tabId);
@@ -376,21 +378,29 @@
       const showHome = homeTabIds.includes(tabId);
       if (managerView || showHome) {
         await invoke("set_page_content_visible", { visible: false });
+        if (request !== tabSelectionRequest) return;
       }
       await invoke("activate_tab", { tabId });
-      tabs = await invoke<Tab[]>("list_tabs");
+      if (request !== tabSelectionRequest) return;
+      const currentTabs = await invoke<Tab[]>("list_tabs");
+      if (request !== tabSelectionRequest) return;
+      tabs = currentTabs;
       activeTabId = tabId;
       address = showHome ? "" : tabs.find((tab) => tab.id === tabId)?.url ?? "";
       if (!managerView && !showHome) {
         await invoke("set_page_content_visible", { visible: true });
+        if (request !== tabSelectionRequest) return;
       }
       isLoading = !showHome && loadingTabIds.includes(tabId);
       await refreshAdblockStatus(address);
+      if (request !== tabSelectionRequest) return;
       await refreshOnekoSettings(address);
+      if (request !== tabSelectionRequest) return;
       await refreshBookmarkStatus(address);
+      if (request !== tabSelectionRequest) return;
       await resizeContent();
     } catch (error) {
-      showError(error);
+      if (request === tabSelectionRequest) showError(error);
     }
   }
 
