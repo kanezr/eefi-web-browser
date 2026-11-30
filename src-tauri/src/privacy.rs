@@ -244,7 +244,10 @@ fn load_privacy_boolean(connection: &Connection, key: &str) -> Result<bool, Stri
     match value.as_deref() {
         None | Some("false") => Ok(false),
         Some("true") => Ok(true),
-        Some(_) => Err(format!("stored privacy preference {key} is invalid")),
+        Some(_) => {
+            eprintln!("stored privacy preference {key} is invalid; defaulting to false");
+            Ok(false)
+        }
     }
 }
 
@@ -695,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_preference_is_loaded_and_validated() {
+    fn persisted_preference_defaults_invalid_values_to_disabled() {
         let connection = Connection::open_in_memory().expect("open in-memory database");
         connection
             .execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
@@ -704,7 +707,7 @@ mod tests {
         set_setting(&connection, "privacy.https_only", "true").expect("save setting");
         assert!(load_https_only(&connection).expect("load enabled preference"));
         set_setting(&connection, "privacy.https_only", "invalid").expect("save invalid setting");
-        assert!(load_https_only(&connection).is_err());
+        assert!(!load_https_only(&connection).expect("default invalid preference"));
         set_setting(&connection, "privacy.block_third_party_cookies", "true")
             .expect("save third-party cookie preference");
         assert!(load_block_third_party_cookies(&connection).expect("load cookie preference"));

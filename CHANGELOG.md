@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Default corrupt privacy boolean settings to disabled and log the invalid
+  setting so they do not block privacy commands or clear-on-exit.
 - Cancel pending omnibox suggestion work when the browser component is
   destroyed.
 - Restore the previously saved download directory when changing it fails.
