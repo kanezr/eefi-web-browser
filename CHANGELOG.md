@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Avoid guessing which download finished when multiple active records share a
+  URL; URL-only completion now updates a record only when the match is unique.
 - Serialize SQLite schema migrations with an immediate write transaction and
   tolerate already-created first-run objects when multiple app instances open
   the same new profile.

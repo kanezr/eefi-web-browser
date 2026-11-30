@@ -395,8 +395,8 @@ mod tests {
     use super::*;
     use crate::storage::{
         add_bookmark, create_bookmark_folder, delete_history_for_site, finish_download,
-        insert_download, list_bookmarks, list_downloads, list_history, record_history,
-        save_session, SessionSnapshot, SessionTab,
+        finish_download_for_request, insert_download, list_bookmarks, list_downloads, list_history,
+        record_history, save_session, SessionSnapshot, SessionTab,
     };
 
     fn test_connection() -> (tempfile::TempDir, Connection) {
@@ -566,6 +566,53 @@ mod tests {
         assert_eq!(restored.tabs[0].url, "https://example.com/");
         assert_eq!(restored.tabs[0].group_id.as_deref(), Some("7"));
         assert_eq!(restored.groups[0].name, "Research");
+    }
+
+    #[test]
+    fn download_completion_without_path_requires_a_unique_active_url() {
+        let (_directory, connection) = test_connection();
+        let url = "https://example.com/shared.zip";
+        let first_id = insert_download(&connection, url, "C:/Downloads/first.zip", 10)
+            .expect("record first matching download");
+        let second_id = insert_download(&connection, url, "C:/Downloads/second.zip", 11)
+            .expect("record second matching download");
+
+        assert!(
+            !finish_download_for_request(&connection, url, None, true, 20)
+                .expect("leave ambiguous downloads active")
+        );
+        let active_downloads = list_downloads(&connection, 10).expect("read active downloads");
+        assert_eq!(active_downloads.len(), 2);
+        assert!(active_downloads
+            .iter()
+            .all(|download| download.status == "downloading"));
+
+        assert!(finish_download_for_request(
+            &connection,
+            url,
+            Some("C:/Downloads/first.zip"),
+            true,
+            21,
+        )
+        .expect("finish the path-matched download"));
+        assert!(
+            finish_download_for_request(&connection, url, None, true, 22)
+                .expect("finish the only remaining active download")
+        );
+
+        let downloads = list_downloads(&connection, 10).expect("read completed downloads");
+        let first = downloads
+            .iter()
+            .find(|download| download.id == first_id)
+            .expect("first download remains recorded");
+        let second = downloads
+            .iter()
+            .find(|download| download.id == second_id)
+            .expect("second download remains recorded");
+        assert_eq!(first.status, "complete");
+        assert_eq!(first.finished_at, Some(21));
+        assert_eq!(second.status, "complete");
+        assert_eq!(second.finished_at, Some(22));
     }
 
     #[test]
