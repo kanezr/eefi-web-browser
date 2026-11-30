@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Skip invalid persisted user-script rows so one bad entry does not block the
+  script listing or page injection.
 - Sweep stale updater helper and staged executable files at launch, while
   preserving the current staged update and unrelated files.
 - Give each staged update executable a unique nonce so concurrent installs
