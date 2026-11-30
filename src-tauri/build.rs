@@ -41,6 +41,7 @@ const APP_COMMANDS: &[&str] = &[
     "resize_active_view",
     "tab_sleep_timeout_get",
     "tab_sleep_timeout_set",
+    "page_status",
     "adblock_status",
     "adblock_set_enabled",
     "adblock_set_site_allowed",

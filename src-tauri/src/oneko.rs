@@ -124,6 +124,13 @@ pub async fn oneko_settings_get(
     host: Option<String>,
     storage: State<'_, StorageService>,
 ) -> Result<OnekoSettings, String> {
+    settings_for_host(host, storage.inner()).await
+}
+
+pub(crate) async fn settings_for_host(
+    host: Option<String>,
+    storage: &StorageService,
+) -> Result<OnekoSettings, String> {
     let host = host.map(|value| normalize_host(&value)).transpose()?;
     storage
         .with_connection(move |connection| read_settings(connection, host.as_deref()))

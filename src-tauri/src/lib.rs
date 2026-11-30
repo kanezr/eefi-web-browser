@@ -8,17 +8,61 @@ mod tabs;
 mod update_apply;
 mod updater;
 
+use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use tauri::{Manager, WebviewUrl, WindowEvent};
+use url::Url;
 
 async fn run_exit_cleanup_with_timeout<T>(
     duration: std::time::Duration,
     cleanup: impl std::future::Future<Output = T>,
 ) -> Result<T, tokio::time::error::Elapsed> {
     tokio::time::timeout(duration, cleanup).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageStatus {
+    adblock: adblock::AdblockStatus,
+    oneko: oneko::OnekoSettings,
+    bookmarked: bool,
+}
+
+#[tauri::command]
+async fn page_status(
+    url: String,
+    adblock: tauri::State<'_, adblock::AdblockService>,
+    storage: tauri::State<'_, storage::StorageService>,
+) -> Result<PageStatus, String> {
+    let parsed_url = Url::parse(&url).ok();
+    let host = parsed_url
+        .as_ref()
+        .and_then(Url::host_str)
+        .unwrap_or_default()
+        .to_string();
+    let adblock_status = adblock.status(&host)?;
+    let oneko_host = if host.is_empty() { None } else { Some(host) };
+    let oneko_settings = oneko::settings_for_host(oneko_host, storage.inner()).await?;
+    let bookmarked = if parsed_url
+        .as_ref()
+        .map_or(false, |url| matches!(url.scheme(), "http" | "https"))
+    {
+        let bookmark_url = url;
+        storage
+            .with_connection(move |connection| storage::is_bookmarked(connection, &bookmark_url))
+            .await?
+    } else {
+        false
+    };
+
+    Ok(PageStatus {
+        adblock: adblock_status,
+        oneko: oneko_settings,
+        bookmarked,
+    })
 }
 
 pub fn run() {
@@ -154,6 +198,7 @@ pub fn run() {
             tabs::resize_active_view,
             tabs::tab_sleep_timeout_get,
             tabs::tab_sleep_timeout_set,
+            page_status,
             adblock::adblock_status,
             adblock::adblock_set_enabled,
             adblock::adblock_set_site_allowed,

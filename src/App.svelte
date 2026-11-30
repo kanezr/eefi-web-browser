@@ -60,6 +60,11 @@
     hideOnSite: boolean;
     siteHost?: string;
   };
+  type PageStatus = {
+    adblock: AdblockStatus;
+    oneko: OnekoSettings;
+    bookmarked: boolean;
+  };
   type UpdaterSettings = {
     channel: "stable" | "beta";
     automaticUpdates: boolean;
@@ -191,6 +196,38 @@
     return tabGroups.find((group) => group.id === groupId)?.color ?? "transparent";
   }
 
+  async function refreshPageStatus(url = activeTab?.url ?? "") {
+    if (!isCurrentPageUrl(url)) return;
+    const adblockRequest = ++adblockStatusRequest;
+    const onekoRequest = ++onekoSettingsRequest;
+    const bookmarkRequest = ++bookmarkStatusRequest;
+    const requestedTabId = activeTabId;
+    const requestedActiveUrl = activeTab?.url ?? "";
+    const isCurrentPage = () =>
+      requestedTabId === activeTabId && requestedActiveUrl === (activeTab?.url ?? "");
+    try {
+      const status = await invoke<PageStatus>("page_status", { url });
+      if (!isCurrentPage()) return;
+      if (adblockRequest === adblockStatusRequest) {
+        adblockEnabled = status.adblock.enabled;
+        currentSiteAllowed = status.adblock.siteAllowed;
+        blockedCount = status.adblock.blockedCount;
+        filterListError = status.adblock.filterListError;
+      }
+      if (onekoRequest === onekoSettingsRequest) onekoSettings = status.oneko;
+      if (bookmarkRequest === bookmarkStatusRequest) isBookmarked = status.bookmarked;
+    } catch (error) {
+      if (
+        isCurrentPage() &&
+        (adblockRequest === adblockStatusRequest ||
+          onekoRequest === onekoSettingsRequest ||
+          bookmarkRequest === bookmarkStatusRequest)
+      ) {
+        showError(error);
+      }
+    }
+  }
+
   async function refreshAdblockStatus(url = activeTab?.url ?? "") {
     if (!isCurrentPageUrl(url)) return;
     const host = hostForUrl(url);
@@ -220,19 +257,6 @@
       if (request === adblockStatusRequest) await refreshAdblockStatus();
     } catch (error) {
       if (request === adblockStatusRequest) showError(error);
-    }
-  }
-
-  async function refreshOnekoSettings(url = activeTab?.url ?? "") {
-    const host = hostForUrl(url);
-    const request = ++onekoSettingsRequest;
-    try {
-      const settings = await invoke<OnekoSettings>("oneko_settings_get", {
-        host: host || null,
-      });
-      if (request === onekoSettingsRequest) onekoSettings = settings;
-    } catch (error) {
-      showError(error);
     }
   }
 
@@ -329,11 +353,7 @@
       await invoke("set_page_content_visible", { visible: false });
       homeTabIds = [...homeTabIds.filter((id) => id !== tab.id), tab.id];
       address = "";
-      await Promise.all([
-        refreshAdblockStatus(""),
-        refreshBookmarkStatus(""),
-        refreshOnekoSettings(""),
-      ]);
+      await refreshPageStatus("");
       await resizeContent();
       focusAddress();
     } catch (error) {
@@ -358,9 +378,7 @@
       await invoke("set_page_content_visible", {
         visible: !managerView && !activeIsHome,
       });
-      await refreshAdblockStatus(address);
-      await refreshBookmarkStatus(address);
-      await refreshOnekoSettings(address);
+      await refreshPageStatus(address);
       await resizeContent();
     } catch (error) {
       showError(error);
@@ -390,11 +408,7 @@
         if (request !== tabSelectionRequest) return;
       }
       isLoading = !showHome && loadingTabIds.includes(tabId);
-      await refreshAdblockStatus(address);
-      if (request !== tabSelectionRequest) return;
-      await refreshOnekoSettings(address);
-      if (request !== tabSelectionRequest) return;
-      await refreshBookmarkStatus(address);
+      await refreshPageStatus(address);
       if (request !== tabSelectionRequest) return;
       await resizeContent();
     } catch (error) {
@@ -532,9 +546,7 @@
       address = isHome ? "" : tab.url;
       setTabLoading(tab.id, !isHome);
       await invoke("set_page_content_visible", { visible: !isHome });
-      await refreshAdblockStatus(address);
-      await refreshOnekoSettings(address);
-      await refreshBookmarkStatus(address);
+      await refreshPageStatus(address);
       await resizeContent();
       if (isHome) focusAddress();
     } catch (error) {
@@ -584,9 +596,7 @@
       await invoke("set_page_content_visible", {
         visible: !managerView && !homeTabIds.includes(activeTabId),
       });
-      await refreshAdblockStatus(address);
-      await refreshOnekoSettings(address);
-      await refreshBookmarkStatus(address);
+      await refreshPageStatus(address);
       await resizeContent();
     } catch (error) {
       showError(error);
@@ -887,9 +897,7 @@
           if (payload.tabId === activeTabId) {
             address = payload.url === "about:blank" ? "" : payload.url;
             if (payload.title === "finished") {
-              void refreshBookmarkStatus(payload.url);
-              void refreshAdblockStatus(payload.url);
-              void refreshOnekoSettings(payload.url);
+              void refreshPageStatus(payload.url);
             }
           }
         });
@@ -924,9 +932,7 @@
             );
             if (payload.tabId === activeTabId && previousUrl !== payload.url) {
               address = payload.url;
-              void refreshBookmarkStatus(payload.url);
-              void refreshAdblockStatus(payload.url);
-              void refreshOnekoSettings(payload.url);
+              void refreshPageStatus(payload.url);
             }
           },
         );
@@ -1001,10 +1007,8 @@
         }
         address = homeTabIds.includes(activeTabId) ? "" : activeTab?.url ?? "";
         await Promise.all([
-          refreshAdblockStatus(address),
-          refreshOnekoSettings(address),
+          refreshPageStatus(address),
           refreshBookmarkBar(),
-          refreshBookmarkStatus(),
         ]);
         await resizeContent();
         focusAddress();

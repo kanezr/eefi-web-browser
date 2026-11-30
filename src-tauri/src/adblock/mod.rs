@@ -522,7 +522,7 @@ impl AdblockService {
             .blocked)
     }
 
-    fn status(&self, host: &str) -> Result<AdblockStatus, String> {
+    pub(crate) fn status(&self, host: &str) -> Result<AdblockStatus, String> {
         let host = if host.trim().is_empty() {
             None
         } else {
