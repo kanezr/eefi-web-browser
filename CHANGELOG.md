@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Debounce library bookmark/history searches and ignore stale query responses.
 - Keep navigation results from background tabs from overwriting the active
   tab's address bar.
 - Treat download pause-state tracking as best-effort after the native control

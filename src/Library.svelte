@@ -117,6 +117,8 @@
   let downloadControlPending = $state<Record<number, boolean>>({});
   let userScripts = $state<UserScript[]>([]);
   let query = $state("");
+  let searchRequest = 0;
+  let searchTimeout: number | undefined;
   let error = $state("");
   let editId = $state<number | null>(null);
   let title = $state("");
@@ -193,30 +195,60 @@
     bookmarks.some((bookmark) => bookmark.url === currentUrl),
   );
 
-  async function loadBookmarks() {
+  async function loadBookmarks(
+    request = ++searchRequest,
+    searchQuery = query,
+    selectedFolderId = folderId,
+  ) {
+    if (request !== searchRequest) return;
     try {
-      const selectedFolder = folderId ? Number(folderId) : null;
-      bookmarks = await invoke<Bookmark[]>("bookmarks_list", {
-        query: query || null,
+      const selectedFolder = selectedFolderId ? Number(selectedFolderId) : null;
+      const results = await invoke<Bookmark[]>("bookmarks_list", {
+        query: searchQuery || null,
         barOnly: false,
         folderId: selectedFolder,
       });
-      folders = await invoke<Folder[]>("bookmark_folders");
+      if (request !== searchRequest) return;
+      bookmarks = results;
+      const loadedFolders = await invoke<Folder[]>("bookmark_folders");
+      if (request !== searchRequest) return;
+      folders = loadedFolders;
       onBookmarksChange();
     } catch (reason) {
-      reportError(reason);
+      if (request === searchRequest) reportError(reason);
     }
   }
 
-  async function loadHistory() {
+  async function loadHistory(request = ++searchRequest, searchQuery = query) {
+    if (request !== searchRequest) return;
     try {
-      history = await invoke<HistoryEntry[]>("history_list", {
-        query: query || null,
+      const results = await invoke<HistoryEntry[]>("history_list", {
+        query: searchQuery || null,
         limit: 500,
       });
+      if (request === searchRequest) history = results;
     } catch (reason) {
-      reportError(reason);
+      if (request === searchRequest) reportError(reason);
     }
+  }
+
+  function scheduleSearch(event: Event) {
+    query = (event.currentTarget as HTMLInputElement).value;
+    if (searchTimeout !== undefined) window.clearTimeout(searchTimeout);
+    const request = ++searchRequest;
+    const searchView = view;
+    const searchQuery = query;
+    const selectedFolderId = folderId;
+    const timeout = window.setTimeout(() => {
+      if (searchTimeout === timeout) searchTimeout = undefined;
+      if (request !== searchRequest) return;
+      if (searchView === "bookmarks") {
+        void loadBookmarks(request, searchQuery, selectedFolderId);
+      } else if (searchView === "history") {
+        void loadHistory(request, searchQuery);
+      }
+    }, 180);
+    searchTimeout = timeout;
   }
 
   async function loadDownloads() {
@@ -645,9 +677,11 @@
 
   $effect(() => {
     void view;
-    void query;
     void folderId;
     if (view === "privacy") void currentUrl;
+    if (searchTimeout !== undefined) window.clearTimeout(searchTimeout);
+    searchTimeout = undefined;
+    searchRequest++;
     void loadView();
   });
 
@@ -1007,7 +1041,7 @@
 
   {#if view === "bookmarks"}
     <div class="library-toolbar">
-      <input class="library-search" bind:value={query} placeholder="Search bookmarks" aria-label="Search bookmarks" />
+      <input class="library-search" value={query} oninput={scheduleSearch} placeholder="Search bookmarks" aria-label="Search bookmarks" />
       {#if isHttpUrl(currentUrl)}
         <button class="primary-button" onclick={addCurrentPage}>
           {currentPageAlreadyBookmarked ? "Save current page again" : "Add current page"}
@@ -1073,7 +1107,7 @@
     </div>
   {:else if view === "history"}
     <div class="library-toolbar">
-      <input class="library-search" bind:value={query} placeholder="Search visited pages" aria-label="Search history" />
+      <input class="library-search" value={query} oninput={scheduleSearch} placeholder="Search visited pages" aria-label="Search history" />
       <button onclick={() => (showClearDialog = true)}>Clear browsing data</button>
     </div>
     <div class="result-list">
