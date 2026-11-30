@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Merge persisted site-permission grants with changes made while permissions are
+  loading, preserving unrelated grants instead of discarding all persisted data.
 - Remove navigation-generation tracking entries when tabs are closed to prevent
   per-window state from growing over repeated tab lifecycles.
 - Continue restoring saved tabs when one tab has an invalid URL or cannot be

@@ -31,7 +31,7 @@ struct PrivacyInner {
     preferences_loaded: AtomicBool,
     preference_lock: Mutex<()>,
     site_permissions: RwLock<HashSet<(String, String)>>,
-    site_permissions_changed: AtomicBool,
+    modified_site_permissions: Mutex<HashSet<(String, String)>>,
     site_permissions_loaded: AtomicBool,
     site_permissions_lock: Mutex<()>,
 }
@@ -140,13 +140,20 @@ impl PrivacyService {
             .site_permissions_lock
             .lock()
             .map_err(|_| "site permission lock is poisoned".to_string())?;
-        if !self.0.site_permissions_changed.load(Ordering::Relaxed) {
-            self.0
-                .site_permissions
-                .write()
-                .map_err(|_| "site permission map is poisoned".to_string())?
-                .extend(permissions);
-        }
+        let modified_permissions = self
+            .0
+            .modified_site_permissions
+            .lock()
+            .map_err(|_| "modified site permission set is poisoned".to_string())?;
+        self.0
+            .site_permissions
+            .write()
+            .map_err(|_| "site permission map is poisoned".to_string())?
+            .extend(
+                permissions
+                    .into_iter()
+                    .filter(|permission| !modified_permissions.contains(permission)),
+            );
         self.0
             .site_permissions_loaded
             .store(true, Ordering::Relaxed);
@@ -171,13 +178,15 @@ impl PrivacyService {
             .map_err(|_| "site permission map is poisoned".to_string())?;
         let grant = (origin.to_string(), permission.to_string());
         if allowed {
-            permissions.insert(grant);
+            permissions.insert(grant.clone());
         } else {
             permissions.remove(&grant);
         }
         self.0
-            .site_permissions_changed
-            .store(true, Ordering::Relaxed);
+            .modified_site_permissions
+            .lock()
+            .map_err(|_| "modified site permission set is poisoned".to_string())?
+            .insert(grant);
         Ok(())
     }
 
@@ -706,5 +715,37 @@ mod tests {
         assert!(!service
             .site_permission_allowed("https://example.com", "camera")
             .expect("read revoked camera permission"));
+    }
+
+    #[test]
+    fn restoring_permissions_merges_with_changes_made_during_load() {
+        let service = PrivacyService::default();
+        service
+            .set_site_permission("https://example.com", "camera", true)
+            .expect("allow new camera grant");
+        service
+            .set_site_permission("https://revoked.example", "microphone", false)
+            .expect("deny persisted microphone grant");
+
+        let mut persisted = HashSet::new();
+        persisted.insert(("https://example.com".to_string(), "camera".to_string()));
+        persisted.insert(("https://example.org".to_string(), "microphone".to_string()));
+        persisted.insert((
+            "https://revoked.example".to_string(),
+            "microphone".to_string(),
+        ));
+        service
+            .restore_site_permissions(persisted)
+            .expect("merge persisted permissions");
+
+        assert!(service
+            .site_permission_allowed("https://example.com", "camera")
+            .expect("read concurrent camera grant"));
+        assert!(service
+            .site_permission_allowed("https://example.org", "microphone")
+            .expect("read unrelated persisted grant"));
+        assert!(!service
+            .site_permission_allowed("https://revoked.example", "microphone")
+            .expect("read revoked persisted grant"));
     }
 }
