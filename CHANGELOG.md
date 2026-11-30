@@ -7,9 +7,13 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 ## [Unreleased]
 
 ### Fixed
+
 - Continue restoring saved tabs when one tab has an invalid URL or cannot be
   recreated; log the failed tab and preserve the successfully restored tabs and
   active selection.
+- Bound the complete browser exit cleanup, including session flushing, privacy
+  preference loading, and profile-data clearing, with a five-second timeout so
+  a stalled cleanup cannot prevent the browser from exiting.
 
 ## [0.1.4] - 2026-11-28
 
@@ -34,6 +38,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
   count.
 
 ### Fixed
+
 - Ignore stale bookmark/ad-block status responses and serialize tab activation
   with sleeping-tab transitions.
 - Invalidate the compiled ad-block engine when built-in rules change, so

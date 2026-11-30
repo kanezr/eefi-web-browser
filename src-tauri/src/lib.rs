@@ -14,6 +14,13 @@ use std::sync::{
 };
 use tauri::{Manager, WebviewUrl, WindowEvent};
 
+async fn run_exit_cleanup_with_timeout<T>(
+    duration: std::time::Duration,
+    cleanup: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    tokio::time::timeout(duration, cleanup).await
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(tabs::BrowserState::default())
@@ -216,33 +223,38 @@ pub fn run() {
                 .clone();
             let cleanup_finished = exit_cleanup_finished.clone();
             tauri::async_runtime::spawn(async move {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    tabs::flush_session_on_exit(&app_handle),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => eprintln!("could not flush browser session on exit: {error}"),
-                    Err(_) => eprintln!("timed out flushing browser session on exit"),
-                }
-                match privacy::ensure_preferences_loaded(&storage, &privacy).await {
-                    Ok(()) if privacy.clear_cookies_on_exit() => {
-                        match app_handle.get_webview("main") {
-                            Some(webview) => {
-                                if let Err(error) =
-                                    privacy::clear_profile_data(webview, true, true).await
-                                {
-                                    eprintln!("could not clear browsing data on exit: {error}");
-                                }
-                            }
-                            None => eprintln!(
-                                "could not clear browsing data on exit: main webview missing"
-                            ),
+                match run_exit_cleanup_with_timeout(std::time::Duration::from_secs(5), async {
+                    match tabs::flush_session_on_exit(&app_handle).await {
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("could not flush browser session on exit: {error}")
                         }
                     }
+                    match privacy::ensure_preferences_loaded(&storage, &privacy).await {
+                        Ok(()) if privacy.clear_cookies_on_exit() => {
+                            match app_handle.get_webview("main") {
+                                Some(webview) => {
+                                    if let Err(error) =
+                                        privacy::clear_profile_data(webview, true, true).await
+                                    {
+                                        eprintln!("could not clear browsing data on exit: {error}");
+                                    }
+                                }
+                                None => eprintln!(
+                                    "could not clear browsing data on exit: main webview missing"
+                                ),
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("could not load exit privacy settings: {error}")
+                        }
+                    }
+                })
+                .await
+                {
                     Ok(()) => {}
-                    Err(error) => eprintln!("could not load exit privacy settings: {error}"),
+                    Err(_) => eprintln!("timed out browser exit cleanup"),
                 }
                 cleanup_finished.store(true, Ordering::Release);
                 app_handle.exit(0);
@@ -253,4 +265,27 @@ pub fn run() {
 
 pub fn run_update_helper() -> bool {
     update_apply::run_if_requested()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_exit_cleanup_with_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn exit_cleanup_timeout_bounds_the_whole_cleanup() {
+        let completed = tauri::async_runtime::block_on(run_exit_cleanup_with_timeout(
+            Duration::from_millis(10),
+            async {
+                futures_util::future::pending::<()>().await;
+            },
+        ));
+        assert!(completed.is_err());
+
+        let completed = tauri::async_runtime::block_on(run_exit_cleanup_with_timeout(
+            Duration::from_secs(1),
+            async { 42 },
+        ));
+        assert_eq!(completed.expect("cleanup completed"), 42);
+    }
 }
