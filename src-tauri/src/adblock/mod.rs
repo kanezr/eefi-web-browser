@@ -2486,6 +2486,7 @@ pub fn attach_to_webview(
                         let cosmetic_scripts =
                             Rc::new(RefCell::new(CosmeticScriptRegistry::default()));
                         let navigation_service = cosmetic_service.clone();
+                        let navigation_privacy = privacy.clone();
                         let threat_service = cosmetic_service.clone();
                         let navigation_scripts = cosmetic_scripts.clone();
                         let navigation_handler = NavigationStartingEventHandler::create(Box::new(
@@ -2510,12 +2511,15 @@ pub fn attach_to_webview(
                                         eprintln!("could not check malware blocklist: {error}");
                                     }
                                 }
+                                let cosmetic_url = navigation_privacy
+                                    .upgrade_request_url(&url)
+                                    .unwrap_or(url);
                                 install_cosmetic_script(
                                     &core,
                                     &navigation_service,
                                     &navigation_scripts,
                                     "main",
-                                    &url,
+                                    &cosmetic_url,
                                     true,
                                 );
                                 Ok(())
@@ -2577,6 +2581,7 @@ pub fn attach_to_webview(
                         match core.cast::<ICoreWebView2_4>() {
                             Ok(core_4) => {
                                 let frame_service = cosmetic_service.clone();
+                                let frame_privacy = privacy.clone();
                                 let frame_scripts = cosmetic_scripts.clone();
                                 let frame_handler = FrameCreatedEventHandler::create(Box::new(
                                     move |sender, args| {
@@ -2591,6 +2596,7 @@ pub fn attach_to_webview(
                                             &core,
                                             frame,
                                             frame_service.clone(),
+                                            frame_privacy.clone(),
                                             frame_scripts.clone(),
                                         ) {
                                             eprintln!(
@@ -2753,6 +2759,7 @@ fn attach_frame_cosmetics(
     core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
     frame: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Frame,
     service: AdblockService,
+    privacy: PrivacyService,
     registered_scripts: CosmeticScriptRegistryRef,
 ) -> windows::core::Result<()> {
     use webview2_com::{
@@ -2773,6 +2780,7 @@ fn attach_frame_cosmetics(
     };
     let navigation_core = core.clone();
     let navigation_service = service.clone();
+    let navigation_privacy = privacy.clone();
     let navigation_scripts = registered_scripts.clone();
     let navigation_key = frame_id.clone();
     let navigation_handler =
@@ -2782,12 +2790,14 @@ fn attach_frame_cosmetics(
             };
             let mut uri = PWSTR::null();
             unsafe { args.Uri(&mut uri)? };
+            let url = take_pwstr(uri);
+            let cosmetic_url = navigation_privacy.upgrade_request_url(&url).unwrap_or(url);
             install_cosmetic_script(
                 &navigation_core,
                 &navigation_service,
                 &navigation_scripts,
                 &navigation_key,
-                &take_pwstr(uri),
+                &cosmetic_url,
                 false,
             );
             Ok(())
@@ -2854,6 +2864,7 @@ fn attach_frame_cosmetics(
     if let Ok(frame_7) = frame.cast::<ICoreWebView2Frame7>() {
         let nested_core = core.clone();
         let nested_service = service.clone();
+        let nested_privacy = privacy.clone();
         let nested_scripts = registered_scripts.clone();
         let child_handler = FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else {
@@ -2864,6 +2875,7 @@ fn attach_frame_cosmetics(
                 &nested_core,
                 child,
                 nested_service.clone(),
+                nested_privacy.clone(),
                 nested_scripts.clone(),
             ) {
                 eprintln!("could not attach nested cosmetic frame handler: {error}");

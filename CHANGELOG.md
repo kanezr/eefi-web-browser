@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Match cosmetic document-start scripts against HTTPS URLs after HTTPS-only
+  upgrades, including frame navigations.
 - Load privacy preferences before creating the initial page so HTTPS-only and
   third-party-cookie protections apply to its first navigation.
 - Log and default corrupt ad-block enabled and custom-list settings instead of
