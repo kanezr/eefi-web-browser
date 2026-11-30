@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Keep navigation results from background tabs from overwriting the active
+  tab's address bar.
 - Treat download pause-state tracking as best-effort after the native control
   action succeeds.
 - Reject oversized history URLs before attempting to persist them.

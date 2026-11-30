@@ -380,22 +380,23 @@
 
   async function navigate() {
     const input = address.trim();
-    if (!input || !activeTabId) return;
+    const tabId = activeTabId;
+    if (!input || !tabId) return;
     try {
       if (browserMenuOpen) await closeBrowserMenu();
       const wasManagerOpen = managerView !== null;
       managerView = null;
-      if (wasManagerOpen || homeTabIds.includes(activeTabId)) {
+      if (wasManagerOpen || homeTabIds.includes(tabId)) {
         await invoke("set_page_content_visible", { visible: true });
       }
-      homeTabIds = homeTabIds.filter((id) => id !== activeTabId);
+      homeTabIds = homeTabIds.filter((id) => id !== tabId);
       isLoading = true;
       message = "";
       const url = await invoke<string>("navigate", {
-        tabId: activeTabId,
+        tabId,
         input,
       });
-      address = url;
+      if (activeTabId === tabId) address = url;
     } catch (error) {
       isLoading = false;
       showError(error);
