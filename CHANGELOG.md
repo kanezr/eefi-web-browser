@@ -4,6 +4,13 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Continue restoring saved tabs when one tab has an invalid URL or cannot be
+  recreated; log the failed tab and preserve the successfully restored tabs and
+  active selection.
+
 ## [0.1.4] - 2026-11-28
 
 ### Added
@@ -27,7 +34,6 @@ Notable changes to Eefi Browser are documented here. This changelog follows
   count.
 
 ### Fixed
-
 - Ignore stale bookmark/ad-block status responses and serialize tab activation
   with sleeping-tab transitions.
 - Invalidate the compiled ad-block engine when built-in rules change, so

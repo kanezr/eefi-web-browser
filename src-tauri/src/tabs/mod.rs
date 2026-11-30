@@ -2715,34 +2715,63 @@ pub async fn restore_session(
         .iter()
         .position(|tab| tab.active)
         .unwrap_or_default();
+    let mut restored_tabs: Vec<(usize, String)> = Vec::new();
     let first = &saved_session.tabs[0];
-    let first_url = safe_session_url(&first.url)?;
-    {
-        let mut data = state
-            .0
-            .lock()
-            .map_err(|_| "browser tab state lock is poisoned".to_string())?;
-        let tab = data
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.id == "1")
-            .ok_or_else(|| "initial browser tab is missing".to_string())?;
-        tab.title = first.title.chars().take(512).collect();
-        tab.url = first_url.to_string();
-        tab.group_id = first.group_id.clone();
-        data.revision = data.revision.saturating_add(1);
-    }
-    if first_url.as_str() != "about:blank" {
-        app.get_webview(&state.page_label("1"))
-            .ok_or_else(|| "initial browser tab webview is missing".to_string())?
-            .navigate(first_url)
-            .map_err(|error| format!("could not restore initial tab: {error}"))?;
+    match safe_session_url(&first.url) {
+        Ok(first_url) => {
+            let navigate_result = if first_url.as_str() == "about:blank" {
+                Ok(())
+            } else {
+                match app.get_webview(&state.page_label("1")) {
+                    Some(webview) => webview
+                        .navigate(first_url.clone())
+                        .map_err(|error| format!("could not restore initial tab: {error}")),
+                    None => Err("initial browser tab webview is missing".to_string()),
+                }
+            };
+            match navigate_result {
+                Ok(()) => {
+                    {
+                        let mut data = state
+                            .0
+                            .lock()
+                            .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+                        let tab = data
+                            .tabs
+                            .iter_mut()
+                            .find(|tab| tab.id == "1")
+                            .ok_or_else(|| "initial browser tab is missing".to_string())?;
+                        tab.title = first.title.chars().take(512).collect();
+                        tab.url = first_url.to_string();
+                        tab.group_id = first.group_id.clone();
+                        data.revision = data.revision.saturating_add(1);
+                    }
+                    restored_tabs.push((0, "1".to_string()));
+                }
+                Err(error) => eprintln!(
+                    "could not restore saved tab at position 0 ({:?}); skipping tab: {error}",
+                    first.title
+                ),
+            }
+        }
+        Err(error) => eprintln!(
+            "could not restore saved tab at position 0 ({:?}); skipping tab: {error}",
+            first.title
+        ),
     }
 
-    let mut tab_ids = vec!["1".to_string()];
-    for saved in saved_session.tabs.iter().skip(1) {
-        let url = safe_session_url(&saved.url)?;
-        let tab = create_tab_internal(
+    for (position, saved) in saved_session.tabs.iter().enumerate().skip(1) {
+        let url = match safe_session_url(&saved.url) {
+            Ok(url) => url,
+            Err(error) => {
+                eprintln!(
+                    "could not restore saved tab at position {position} ({:?}); skipping tab: {error}",
+                    saved.title
+                );
+                continue;
+            }
+        };
+        match create_tab_internal(
             app.clone(),
             state.clone(),
             storage.inner().clone(),
@@ -2753,21 +2782,30 @@ pub async fn restore_session(
             saved.title.chars().take(512).collect(),
             saved.group_id.clone(),
         )
-        .await?;
-        tab_ids.push(tab.id);
+        .await
+        {
+            Ok(tab) => restored_tabs.push((position, tab.id)),
+            Err(error) => eprintln!(
+                "could not restore saved tab at position {position} ({:?}); skipping tab: {error}",
+                saved.title
+            ),
+        }
     }
-    let selected_id = tab_ids
-        .get(active_position)
-        .ok_or_else(|| "saved active tab is out of range".to_string())?;
-    activate_tab_internal(
-        &app,
-        selected_id,
-        &state,
-        storage.inner(),
-        download_location.inner(),
-        adblock.inner(),
-        privacy.inner(),
-    )?;
+    if let Some(selected_id) = restored_tab_id(&restored_tabs, active_position) {
+        if let Err(error) = activate_tab_internal(
+            &app,
+            &selected_id,
+            &state,
+            storage.inner(),
+            download_location.inner(),
+            adblock.inner(),
+            privacy.inner(),
+        ) {
+            eprintln!(
+                "could not activate restored tab {selected_id}; skipping active-tab selection: {error}"
+            );
+        }
+    }
     queue_session_save(app, state.clone());
     list_tabs_for_state(&state)
 }
@@ -3966,6 +4004,14 @@ fn safe_session_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+fn restored_tab_id(restored_tabs: &[(usize, String)], active_position: usize) -> Option<String> {
+    restored_tabs
+        .iter()
+        .find(|(position, _)| *position == active_position)
+        .or_else(|| restored_tabs.first())
+        .map(|(_, tab_id)| tab_id.clone())
+}
+
 fn is_http_url(value: &str) -> bool {
     Url::parse(value)
         .map(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
@@ -4042,9 +4088,10 @@ mod tests {
     use super::{
         assign_tab_to_group, idle_tabs_past_timeout, is_page_webview_label,
         parse_tab_sleep_timeout, persist_pending_session_save, remember_closed_tab,
-        remove_cancelled_download_file, rollback_tab_metadata, update_tab_url, validate_find_query,
-        validate_group_details, validate_pdf_output_path, validate_tab_sleep_timeout, BrowserData,
-        BrowserState, TabGroup, TabInfo, TabSleepPolicy, MAX_CLOSED_TABS,
+        remove_cancelled_download_file, restored_tab_id, rollback_tab_metadata, safe_session_url,
+        update_tab_url, validate_find_query, validate_group_details, validate_pdf_output_path,
+        validate_tab_sleep_timeout, BrowserData, BrowserState, TabGroup, TabInfo, TabSleepPolicy,
+        MAX_CLOSED_TABS,
     };
     use std::{
         collections::{HashMap, HashSet},
@@ -4059,6 +4106,32 @@ mod tests {
             group_id: None,
             sleeping: false,
         }
+    }
+
+    #[test]
+    fn restored_session_rejects_unsafe_saved_tab_urls() {
+        assert!(safe_session_url("javascript:alert(1)").is_err());
+        assert!(safe_session_url("ftp://example.com/file").is_err());
+        assert!(safe_session_url("not a url").is_err());
+        assert_eq!(
+            safe_session_url("https://example.com/")
+                .expect("HTTPS URL")
+                .as_str(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            safe_session_url("about:blank").expect("blank URL").as_str(),
+            "about:blank"
+        );
+    }
+
+    #[test]
+    fn restored_tab_selection_falls_back_after_skipped_tabs() {
+        let restored = vec![(0, "1".to_string()), (2, "3".to_string())];
+
+        assert_eq!(restored_tab_id(&restored, 1), Some("1".to_string()));
+        assert_eq!(restored_tab_id(&restored, 2), Some("3".to_string()));
+        assert_eq!(restored_tab_id(&[], 0), None);
     }
 
     #[test]
