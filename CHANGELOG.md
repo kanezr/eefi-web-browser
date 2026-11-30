@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Sweep crash-orphaned ad-block cache temp files and corrupt-cache quarantine
+  files at startup to prevent them accumulating indefinitely.
 - Treat cache files with future modification times as stale so clock skew does
   not suppress ad-block filter refreshes.
 - Skip malformed procedural cosmetic rules individually so they do not prevent

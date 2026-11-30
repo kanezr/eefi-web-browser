@@ -1217,6 +1217,20 @@ pub fn start_filter_updates(service: AdblockService, directory: PathBuf, storage
         return;
     }
     tauri::async_runtime::spawn(async move {
+        let cleanup_directory = directory.clone();
+        match tauri::async_runtime::spawn_blocking(move || {
+            sweep_orphaned_cache_files(&cleanup_directory)
+        })
+        .await
+        {
+            Ok(Ok(removed)) if removed > 0 => {
+                eprintln!("removed {removed} orphaned ad blocker cache files");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("could not sweep ad blocker cache artifacts: {error}"),
+            Err(error) => eprintln!("ad blocker cache cleanup worker failed: {error}"),
+        }
+
         if let Err(error) = ensure_preferences_loaded(&storage, &service).await {
             eprintln!("could not load ad blocker preferences: {error}");
         }
@@ -1723,6 +1737,65 @@ fn read_custom_filter_cache_recoverable(
             Ok(HashMap::new())
         }
     }
+}
+
+fn sweep_orphaned_cache_files(directory: &Path) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(format!(
+                "could not read ad blocker cache directory: {error}"
+            ))
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("could not inspect ad blocker cache entry: {error}"))?;
+        if !entry
+            .file_type()
+            .map_err(|error| format!("could not inspect ad blocker cache entry: {error}"))?
+            .is_file()
+        {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if is_orphaned_cache_artifact(&file_name) {
+            std::fs::remove_file(entry.path())
+                .map_err(|error| format!("could not remove {}: {error}", file_name))?;
+            removed = removed.saturating_add(1);
+        }
+    }
+    Ok(removed)
+}
+
+fn is_orphaned_cache_artifact(file_name: &str) -> bool {
+    if let Some(timestamp) = file_name
+        .strip_prefix("custom-filter-lists.corrupt-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return !timestamp.is_empty() && timestamp.bytes().all(|byte| byte.is_ascii_digit());
+    }
+
+    let Some(temporary_name) = file_name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((stem, counter)) = temporary_name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((original_name, process_id)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    !original_name.is_empty()
+        && !process_id.is_empty()
+        && process_id.bytes().all(|byte| byte.is_ascii_digit())
+        && !counter.is_empty()
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn persist_custom_filter_cache(
@@ -3511,6 +3584,36 @@ mod tests {
                 .file_name()
                 .to_string_lossy()
                 .starts_with("custom-filter-lists.corrupt-")));
+    }
+
+    #[test]
+    fn startup_sweep_removes_only_orphaned_cache_artifacts() {
+        let directory = tempfile::tempdir().expect("temporary filter cache");
+        for file_name in [
+            ".engine.bin.123.4.tmp",
+            ".custom-filter-lists.json.123.5.tmp",
+            "custom-filter-lists.corrupt-123456.json",
+        ] {
+            std::fs::write(directory.path().join(file_name), "orphan")
+                .expect("write orphaned cache artifact");
+        }
+        for file_name in ["unrelated.tmp", "custom-filter-lists.corrupt-bad.json"] {
+            std::fs::write(directory.path().join(file_name), "keep")
+                .expect("write unrelated cache file");
+        }
+        std::fs::create_dir(directory.path().join(".directory.123.6.tmp"))
+            .expect("create similarly named directory");
+
+        assert_eq!(
+            sweep_orphaned_cache_files(directory.path()).expect("sweep cache artifacts"),
+            3
+        );
+        assert!(directory.path().join("unrelated.tmp").exists());
+        assert!(directory
+            .path()
+            .join("custom-filter-lists.corrupt-bad.json")
+            .exists());
+        assert!(directory.path().join(".directory.123.6.tmp").is_dir());
     }
 
     #[test]
