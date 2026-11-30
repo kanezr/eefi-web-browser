@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Roll back failed Oneko settings saves so the shared SQLite connection does
+  not remain in an open transaction.
 - Match cosmetic document-start scripts against HTTPS URLs after HTTPS-only
   upgrades, including frame navigations.
 - Load privacy preferences before creating the initial page so HTTPS-only and

@@ -210,18 +210,18 @@ fn save_settings(
     settings: &OnekoSettings,
 ) -> Result<(), String> {
     validate_settings(settings)?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
+    let transaction = connection
+        .unchecked_transaction()
         .map_err(|error| format!("could not begin Oneko settings update: {error}"))?;
     set_setting(
-        connection,
+        &transaction,
         ENABLED_KEY,
         if settings.enabled { "true" } else { "false" },
     )?;
-    set_setting(connection, SPEED_KEY, settings.speed.as_str())?;
-    set_setting(connection, SIZE_KEY, &settings.size.to_string())?;
+    set_setting(&transaction, SPEED_KEY, settings.speed.as_str())?;
+    set_setting(&transaction, SIZE_KEY, &settings.size.to_string())?;
     set_setting(
-        connection,
+        &transaction,
         BROWSER_PAGES_KEY,
         if settings.show_browser_pages {
             "true"
@@ -229,8 +229,8 @@ fn save_settings(
             "false"
         },
     )?;
-    connection
-        .execute_batch("COMMIT")
+    transaction
+        .commit()
         .map_err(|error| format!("could not commit Oneko settings: {error}"))?;
     Ok(())
 }
@@ -413,6 +413,29 @@ mod tests {
         settings.size = 3;
         assert!(validate_settings(&settings).is_err());
         assert!(serde_json::from_str::<OnekoSettings>(r#"{"speed":"turbo"}"#).is_err());
+    }
+
+    #[test]
+    fn failed_settings_save_rolls_back_transaction() {
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_oneko_speed
+                 BEFORE INSERT ON settings
+                 WHEN NEW.key = 'oneko.speed'
+                 BEGIN
+                     SELECT RAISE(FAIL, 'rejected Oneko speed');
+                 END;",
+            )
+            .expect("create rejecting trigger");
+        let error = save_settings(&connection, &OnekoSettings::default())
+            .expect_err("speed write should fail");
+
+        assert!(error.contains("rejected Oneko speed"));
+        assert!(connection.is_autocommit());
+        assert!(get_setting(&connection, ENABLED_KEY)
+            .expect("read enabled setting")
+            .is_none());
     }
 
     #[test]
