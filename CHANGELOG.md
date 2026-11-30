@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Performance
 
+- Apply active webview position and size together with one bounds update during
+  resize.
 - Combine ad-block, Oneko, and bookmark toolbar status into one IPC call per
   navigation.
 - Use tab mutation responses to update browser state without redundant

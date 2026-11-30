@@ -3678,10 +3678,11 @@ pub fn resize_active_view(
     let view = app
         .get_webview(&state.page_label(&active_id))
         .ok_or_else(|| "active tab webview does not exist".to_string())?;
-    view.set_position(tauri::LogicalPosition::new(x, y))
-        .map_err(|error| format!("could not reposition active tab: {error}"))?;
-    view.set_size(tauri::LogicalSize::new(width, height))
-        .map_err(|error| format!("could not resize active tab: {error}"))
+    view.set_bounds(tauri::Rect {
+        position: tauri::LogicalPosition::new(x, y).into(),
+        size: tauri::LogicalSize::new(width, height).into(),
+    })
+    .map_err(|error| format!("could not set active tab bounds: {error}"))
 }
 
 fn get_tab_view(
