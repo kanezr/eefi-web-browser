@@ -271,11 +271,15 @@
   }
 
   async function refreshBookmarkBar() {
-    bookmarksBar = await invoke<Bookmark[]>("bookmarks_list", {
-      query: null,
-      barOnly: true,
-      folderId: null,
-    });
+    try {
+      bookmarksBar = await invoke<Bookmark[]>("bookmarks_list", {
+        query: null,
+        barOnly: true,
+        folderId: null,
+      });
+    } catch (error) {
+      showError(error);
+    }
   }
 
   async function refreshBookmarkStatus(url = activeTab?.url ?? "") {

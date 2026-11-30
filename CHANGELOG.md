@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Handle bookmark-bar refresh errors to avoid unhandled rejections.
 - Prevent older message timers from clearing newer notifications.
 - Clear the tab drag source when dragging ends to prevent stale tab reordering.
 - Clear the custom-filter saving status when a save fails.
