@@ -1082,6 +1082,7 @@
         onclick={() => void selectTab(tab.id)}
         onkeydown={(event) => onTabKeydown(event, tab.id)}
         ondragstart={() => (dragTabId = tab.id)}
+        ondragend={() => (dragTabId = "")}
         ondragover={(event) => event.preventDefault()}
         ondrop={() => dropTab(tab.id)}
         onauxclick={(event) => {

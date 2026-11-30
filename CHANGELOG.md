@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Clear the tab drag source when dragging ends to prevent stale tab reordering.
 - Clear the custom-filter saving status when a save fails.
 - Separate the bookmark list folder filter from the editor's folder selection,
   so editing does not change the active list filter.
