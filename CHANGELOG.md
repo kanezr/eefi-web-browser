@@ -8,6 +8,8 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Remove navigation-generation tracking entries when tabs are closed to prevent
+  per-window state from growing over repeated tab lifecycles.
 - Continue restoring saved tabs when one tab has an invalid URL or cannot be
   recreated; log the failed tab and preserve the successfully restored tabs and
   active selection.

@@ -3183,6 +3183,7 @@ fn rollback_tab_metadata(
     let was_active = data.active_tab_id.as_deref() == Some(tab_id);
     data.tabs.retain(|tab| tab.id != tab_id);
     data.inactive_since.remove(tab_id);
+    data.navigation_generations.remove(tab_id);
     if was_active {
         data.active_tab_id = previous_active.map(str::to_string);
         if let Some(previous_id) = previous_active {
@@ -3254,6 +3255,7 @@ fn close_tab_for_state(
         let removed = data.tabs.remove(index);
         data.inactive_since.remove(tab_id);
         data.active_downloads.remove(tab_id);
+        data.navigation_generations.remove(tab_id);
         let was_active = data.active_tab_id.as_deref() == Some(&tab_id);
         if was_active {
             let next = data.tabs.get(index.min(data.tabs.len().saturating_sub(1)));
@@ -4201,7 +4203,10 @@ mod tests {
             revision: 2,
             page_visible: true,
             restore_attempted: false,
-            navigation_generations: std::collections::HashMap::new(),
+            navigation_generations: std::collections::HashMap::from([
+                ("1".to_string(), 3),
+                ("2".to_string(), 7),
+            ]),
         };
 
         assert!(rollback_tab_metadata(&mut data, "2", Some("1")));
@@ -4214,6 +4219,15 @@ mod tests {
             ["1"]
         );
         assert_eq!(data.active_tab_id.as_deref(), Some("1"));
+        assert_eq!(
+            data.navigation_generations.get("1"),
+            Some(&3),
+            "remaining tabs retain their navigation generation"
+        );
+        assert!(
+            !data.navigation_generations.contains_key("2"),
+            "closed tabs lose their navigation generation"
+        );
     }
 
     #[test]
