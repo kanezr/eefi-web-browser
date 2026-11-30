@@ -8,6 +8,9 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Serialize SQLite schema migrations with an immediate write transaction and
+  tolerate already-created first-run objects when multiple app instances open
+  the same new profile.
 - Sweep crash-orphaned ad-block cache temp files and corrupt-cache quarantine
   files at startup to prevent them accumulating indefinitely.
 - Treat cache files with future modification times as stale so clock skew does
