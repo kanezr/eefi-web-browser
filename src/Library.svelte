@@ -670,6 +670,7 @@
       });
       customFiltersMessage = "Custom filters saved and applied.";
     } catch (reason) {
+      customFiltersMessage = "";
       reportError(reason);
     } finally {
       customFiltersSaving = false;

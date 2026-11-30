@@ -8,6 +8,7 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 
 ### Fixed
 
+- Clear the custom-filter saving status when a save fails.
 - Separate the bookmark list folder filter from the editor's folder selection,
   so editing does not change the active list filter.
 - Debounce library bookmark/history searches and ignore stale query responses.
