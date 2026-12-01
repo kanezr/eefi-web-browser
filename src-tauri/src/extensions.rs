@@ -136,9 +136,23 @@ fn list_user_scripts(connection: &Connection) -> Result<Vec<UserScript>, String>
             })
         })
         .map_err(db_error)?;
-    let scripts = rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
-    for script in &scripts {
-        validate_script(&script.name, &script.match_pattern, &script.source)?;
+    let mut scripts = Vec::new();
+    for row in rows {
+        let script = match row {
+            Ok(script) => script,
+            Err(error) => {
+                eprintln!(
+                    "skipping unreadable stored user script row: {}",
+                    db_error(error)
+                );
+                continue;
+            }
+        };
+        if let Err(error) = validate_script(&script.name, &script.match_pattern, &script.source) {
+            eprintln!("skipping invalid stored user script {}: {error}", script.id);
+            continue;
+        }
+        scripts.push(script);
     }
     Ok(scripts)
 }
@@ -408,5 +422,41 @@ mod tests {
                 .expect("find other site scripts")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn invalid_stored_scripts_are_skipped_without_blocking_injection() {
+        let connection = test_connection();
+        let valid_id = save_user_script(
+            &connection,
+            None,
+            "Valid script",
+            "https://example.com/*",
+            "document.documentElement.dataset.eefi = 'loaded';",
+            true,
+        )
+        .expect("save valid script");
+        connection
+            .execute(
+                "INSERT INTO user_scripts(name, match_pattern, source, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    "Invalid script",
+                    "not a match pattern",
+                    "document.title = 'invalid';",
+                    true,
+                    unix_timestamp()
+                ],
+            )
+            .expect("insert invalid stored script");
+
+        let scripts = list_user_scripts(&connection).expect("list valid scripts");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].id, valid_id);
+
+        let injectable = enabled_scripts_for_url(&connection, "https://example.com/page")
+            .expect("find valid scripts for injection");
+        assert_eq!(injectable.len(), 1);
+        assert_eq!(injectable[0].id, valid_id);
     }
 }

@@ -1,4 +1,8 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -16,6 +20,7 @@ const RELEASES_API: &str =
 const DOWNLOADS_BASE: &str = "https://github.com/kanezr/eefi-web-browser/releases/download/";
 const MAX_UPDATE_SIZE: u64 = 512 * 1024 * 1024;
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+static UPDATE_STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -175,13 +180,17 @@ pub async fn updater_install(
     let parent = target
         .parent()
         .ok_or_else(|| "the browser executable has no parent directory".to_string())?;
-    let staged = parent.join(format!(
-        ".eefi-browser-update-{}-{}.exe",
-        candidate.version,
-        std::process::id()
-    ));
+    let staged = staged_update_path(parent, &candidate.version);
     download_update(&candidate, &staged).await?;
     crate::update_apply::launch_helper(&app, &target, &staged).await
+}
+
+fn staged_update_path(parent: &Path, version: &Version) -> PathBuf {
+    let nonce = UPDATE_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".eefi-browser-update-{version}-{}-{nonce}.exe",
+        std::process::id()
+    ))
 }
 
 fn read_settings(connection: &Connection) -> Result<UpdaterSettings, String> {
@@ -324,7 +333,6 @@ async fn download_update(candidate: &UpdateCandidate, destination: &PathBuf) -> 
     let client = Client::builder()
         .user_agent(format!("Eefi-Browser/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| format!("could not configure update download: {error}"))?;
     let response = client
@@ -472,6 +480,17 @@ mod tests {
             parse_sha256_digest(&format!("sha1:{}", "a".repeat(64))),
             None
         );
+    }
+
+    #[test]
+    fn staged_update_paths_are_unique_for_concurrent_installs() {
+        let directory = tempfile::tempdir().expect("temporary staging directory");
+        let version = Version::parse("1.2.3").expect("valid version");
+
+        let first = staged_update_path(directory.path(), &version);
+        let second = staged_update_path(directory.path(), &version);
+
+        assert_ne!(first, second);
     }
 
     #[test]

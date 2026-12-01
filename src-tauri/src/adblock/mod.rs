@@ -90,6 +90,7 @@ const MAX_PROCEDURAL_COSMETIC_RULES: usize = 128;
 const MAX_PROCEDURAL_COSMETIC_SELECTOR_LENGTH: usize = 512;
 const MAX_PROCEDURAL_COSMETIC_TEXT_LENGTH: usize = 256;
 const BLOCKED_COUNT_SHARDS: usize = 16;
+const MAX_BLOCKED_COUNT_HOSTS_PER_SHARD: usize = 1024;
 static SCRIPTLET_RESOURCES: OnceLock<Vec<Resource>> = OnceLock::new();
 static FILTER_CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -103,6 +104,20 @@ fn blocked_count_shard(host: &str) -> usize {
     let mut hasher = DefaultHasher::new();
     host.hash(&mut hasher);
     hasher.finish() as usize % BLOCKED_COUNT_SHARDS
+}
+
+fn blocked_counter(counts: &mut HashMap<String, Arc<AtomicU64>>, host: String) -> Arc<AtomicU64> {
+    if let Some(counter) = counts.get(&host) {
+        return Arc::clone(counter);
+    }
+    if counts.len() >= MAX_BLOCKED_COUNT_HOSTS_PER_SHARD {
+        if let Some(evicted_host) = counts.keys().next().cloned() {
+            counts.remove(&evicted_host);
+        }
+    }
+    let counter = Arc::new(AtomicU64::new(0));
+    counts.insert(host, Arc::clone(&counter));
+    counter
 }
 
 const SHADOW_DOM_BOOTSTRAP: &str = r#"
@@ -354,6 +369,7 @@ struct AdblockInner {
     preference_lock: Mutex<()>,
     global_preference_changed: AtomicBool,
     modified_sites: Mutex<std::collections::HashSet<String>>,
+    custom_filter_config_changed: AtomicBool,
     preferences_loaded: AtomicBool,
 }
 
@@ -425,6 +441,7 @@ impl AdblockService {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }))
     }
@@ -483,11 +500,7 @@ impl AdblockService {
                 let mut counts = self.0.blocked_counts[blocked_count_shard(&source_host)]
                     .lock()
                     .map_err(|_| "ad blocker counter lock is poisoned".to_string())?;
-                Arc::clone(
-                    counts
-                        .entry(source_host)
-                        .or_insert_with(|| Arc::new(AtomicU64::new(0))),
-                )
+                blocked_counter(&mut counts, source_host)
             };
             let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 Some(count.saturating_add(1))
@@ -509,7 +522,7 @@ impl AdblockService {
             .blocked)
     }
 
-    fn status(&self, host: &str) -> Result<AdblockStatus, String> {
+    pub(crate) fn status(&self, host: &str) -> Result<AdblockStatus, String> {
         let host = if host.trim().is_empty() {
             None
         } else {
@@ -545,6 +558,19 @@ impl AdblockService {
             blocked_count,
             filter_list_error,
         })
+    }
+
+    pub(crate) fn prune_blocked_counts(
+        &self,
+        active_hosts: &HashSet<String>,
+    ) -> Result<(), String> {
+        for shard in &self.0.blocked_counts {
+            shard
+                .lock()
+                .map_err(|_| "ad blocker counter lock is poisoned".to_string())?
+                .retain(|host, _| active_hosts.contains(host));
+        }
+        Ok(())
     }
 
     fn set_filter_list_error(&self, error: Option<String>) -> Result<(), String> {
@@ -598,11 +624,19 @@ impl AdblockService {
     }
 
     fn set_custom_filter_config(&self, config: CustomFilterConfig) -> Result<(), String> {
+        let _guard = self
+            .0
+            .preference_lock
+            .lock()
+            .map_err(|_| "ad blocker preference lock is poisoned".to_string())?;
         *self
             .0
             .custom_filter_config
             .write()
             .map_err(|_| "custom filter settings lock is poisoned".to_string())? = config;
+        self.0
+            .custom_filter_config_changed
+            .store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -690,12 +724,14 @@ impl AdblockService {
                 .into_iter()
                 .filter(|host| !modified_sites.contains(host)),
         );
-        *self
-            .0
-            .custom_filter_config
-            .write()
-            .map_err(|_| "custom filter settings lock is poisoned".to_string())? =
-            custom_filter_config;
+        if !self.0.custom_filter_config_changed.load(Ordering::Relaxed) {
+            *self
+                .0
+                .custom_filter_config
+                .write()
+                .map_err(|_| "custom filter settings lock is poisoned".to_string())? =
+                custom_filter_config;
+        }
         self.0.preferences_loaded.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -740,21 +776,8 @@ impl AdblockService {
             .read()
             .map_err(|_| "ad blocker engine lock is poisoned".to_string())?
             .url_cosmetic_resources(page_url);
-        let mut procedural_candidates =
-            resources.procedural_actions.into_iter().collect::<Vec<_>>();
-        procedural_candidates.sort_unstable();
-        let procedural_actions = procedural_candidates
-            .into_iter()
-            .take(MAX_PROCEDURAL_COSMETIC_RULES * 4)
-            .map(|rule| {
-                serde_json::from_str::<ProceduralOrActionFilter>(&rule)
-                    .map_err(|error| format!("invalid procedural cosmetic rule: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter_map(supported_procedural_action)
-            .take(MAX_PROCEDURAL_COSMETIC_RULES)
-            .collect::<Vec<_>>();
+        let procedural_actions =
+            parse_procedural_actions(resources.procedural_actions.into_iter().collect::<Vec<_>>());
         if resources.hide_selectors.is_empty()
             && resources.injected_script.is_empty()
             && procedural_actions.is_empty()
@@ -878,6 +901,25 @@ fn supported_procedural_action(rule: ProceduralOrActionFilter) -> Option<Procedu
         has_text,
         action: rule.action,
     })
+}
+
+fn parse_procedural_actions(mut candidates: Vec<String>) -> Vec<ProceduralCosmeticRule> {
+    candidates.sort_unstable();
+    candidates
+        .into_iter()
+        .take(MAX_PROCEDURAL_COSMETIC_RULES * 4)
+        .filter_map(
+            |rule| match serde_json::from_str::<ProceduralOrActionFilter>(&rule) {
+                Ok(rule) => Some(rule),
+                Err(error) => {
+                    eprintln!("ignored invalid procedural cosmetic rule: {error}");
+                    None
+                }
+            },
+        )
+        .filter_map(supported_procedural_action)
+        .take(MAX_PROCEDURAL_COSMETIC_RULES)
+        .collect()
 }
 
 fn split_text_pseudo(selector: &str) -> Option<(String, Vec<String>)> {
@@ -1188,18 +1230,34 @@ pub fn start_filter_updates(service: AdblockService, directory: PathBuf, storage
         return;
     }
     tauri::async_runtime::spawn(async move {
+        let cleanup_directory = directory.clone();
+        match tauri::async_runtime::spawn_blocking(move || {
+            sweep_orphaned_cache_files(&cleanup_directory)
+        })
+        .await
+        {
+            Ok(Ok(removed)) if removed > 0 => {
+                eprintln!("removed {removed} orphaned ad blocker cache files");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("could not sweep ad blocker cache artifacts: {error}"),
+            Err(error) => eprintln!("ad blocker cache cleanup worker failed: {error}"),
+        }
+
         if let Err(error) = ensure_preferences_loaded(&storage, &service).await {
             eprintln!("could not load ad blocker preferences: {error}");
         }
 
-        let custom_filter_config = match service.custom_filter_config() {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("could not read custom filter configuration: {error}");
-                if let Err(status_error) = service.set_filter_list_error(Some(error)) {
-                    eprintln!("could not record ad blocker filter status: {status_error}");
+        let custom_filter_config = loop {
+            match service.custom_filter_config() {
+                Ok(config) => break config,
+                Err(error) => {
+                    eprintln!("could not read custom filter configuration: {error}");
+                    if let Err(status_error) = service.set_filter_list_error(Some(error)) {
+                        eprintln!("could not record ad blocker filter status: {status_error}");
+                    }
+                    tokio::time::sleep(FILTER_RETRY_INTERVAL).await;
                 }
-                return;
             }
         };
         let _cache_guard = service.0.filter_refresh_lock.lock().await;
@@ -1234,19 +1292,26 @@ pub fn start_filter_updates(service: AdblockService, directory: PathBuf, storage
         }
         drop(_cache_guard);
 
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-        {
-            Ok(client) => client,
-            Err(error) => {
-                eprintln!("could not create ad blocker update client: {error}");
-                if let Err(status_error) = service.set_filter_list_error(Some(error.to_string())) {
-                    eprintln!("could not record ad blocker filter status: {status_error}");
+        let client = loop {
+            match reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+            {
+                Ok(client) => break client,
+                Err(error) => {
+                    eprintln!("could not create ad blocker update client: {error}");
+                    if let Err(status_error) =
+                        service.set_filter_list_error(Some(error.to_string()))
+                    {
+                        eprintln!("could not record ad blocker filter status: {status_error}");
+                    }
+                    tokio::time::sleep(FILTER_RETRY_INTERVAL).await;
                 }
-                return;
             }
         };
+        if let Err(error) = service.set_filter_list_error(None) {
+            eprintln!("could not clear ad blocker filter status: {error}");
+        }
 
         loop {
             let mut retry_interval = FILTER_UPDATE_INTERVAL;
@@ -1687,6 +1752,65 @@ fn read_custom_filter_cache_recoverable(
     }
 }
 
+fn sweep_orphaned_cache_files(directory: &Path) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(format!(
+                "could not read ad blocker cache directory: {error}"
+            ))
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("could not inspect ad blocker cache entry: {error}"))?;
+        if !entry
+            .file_type()
+            .map_err(|error| format!("could not inspect ad blocker cache entry: {error}"))?
+            .is_file()
+        {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if is_orphaned_cache_artifact(&file_name) {
+            std::fs::remove_file(entry.path())
+                .map_err(|error| format!("could not remove {}: {error}", file_name))?;
+            removed = removed.saturating_add(1);
+        }
+    }
+    Ok(removed)
+}
+
+fn is_orphaned_cache_artifact(file_name: &str) -> bool {
+    if let Some(timestamp) = file_name
+        .strip_prefix("custom-filter-lists.corrupt-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return !timestamp.is_empty() && timestamp.bytes().all(|byte| byte.is_ascii_digit());
+    }
+
+    let Some(temporary_name) = file_name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((stem, counter)) = temporary_name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((original_name, process_id)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    !original_name.is_empty()
+        && !process_id.is_empty()
+        && process_id.bytes().all(|byte| byte.is_ascii_digit())
+        && !counter.is_empty()
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn persist_custom_filter_cache(
     directory: &Path,
     custom_lists: &HashMap<String, String>,
@@ -1856,7 +1980,7 @@ fn filter_cache_is_stale(
         let modified = metadata
             .modified()
             .map_err(|error| format!("could not read {filename} modification time: {error}"))?;
-        if now.duration_since(modified).unwrap_or_default() >= FILTER_UPDATE_INTERVAL {
+        if cache_entry_is_stale(now, modified) {
             return Ok(true);
         }
     }
@@ -1879,11 +2003,18 @@ fn filter_cache_is_stale(
         let modified = metadata.modified().map_err(|error| {
             format!("could not read custom filter cache modification time: {error}")
         })?;
-        if now.duration_since(modified).unwrap_or_default() >= FILTER_UPDATE_INTERVAL {
+        if cache_entry_is_stale(now, modified) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn cache_entry_is_stale(now: SystemTime, modified: SystemTime) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age >= FILTER_UPDATE_INTERVAL,
+        Err(_) => true,
+    }
 }
 
 fn load_preferences(
@@ -1900,7 +2031,10 @@ fn load_preferences(
     let enabled = match enabled_value.as_deref() {
         None | Some("true") => true,
         Some("false") => false,
-        Some(_) => return Err("stored ad blocker preference is invalid".to_string()),
+        Some(_) => {
+            eprintln!("stored ad blocker preference is invalid; defaulting to true");
+            true
+        }
     };
     let mut statement = connection
         .prepare("SELECT host FROM site_permissions WHERE adblock_allowed = 1")
@@ -1910,14 +2044,18 @@ fn load_preferences(
         .map_err(|error| format!("could not read ad blocker allowlist: {error}"))?
         .collect::<Result<std::collections::HashSet<_>, _>>()
         .map_err(|error| format!("could not decode ad blocker allowlist: {error}"))?;
-    let list_urls = load_filter_setting(connection, "adblock.custom_list_urls")?
-        .map(|value| {
-            serde_json::from_str::<Vec<String>>(&value).map_err(|error| {
-                format!("stored custom filter list configuration is invalid: {error}")
-            })
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let list_urls = match load_filter_setting(connection, "adblock.custom_list_urls")? {
+        Some(value) => match serde_json::from_str::<Vec<String>>(&value) {
+            Ok(list_urls) => list_urls,
+            Err(error) => {
+                eprintln!(
+                    "stored custom filter list configuration is invalid: {error}; defaulting to an empty list"
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let user_rules = load_filter_setting(connection, "adblock.user_rules")?.unwrap_or_default();
     let custom_filter_config = validate_custom_filter_config(list_urls, user_rules)?;
     Ok((enabled, allowed_sites, custom_filter_config))
@@ -2361,6 +2499,7 @@ pub fn attach_to_webview(
                         let cosmetic_scripts =
                             Rc::new(RefCell::new(CosmeticScriptRegistry::default()));
                         let navigation_service = cosmetic_service.clone();
+                        let navigation_privacy = privacy.clone();
                         let threat_service = cosmetic_service.clone();
                         let navigation_scripts = cosmetic_scripts.clone();
                         let navigation_handler = NavigationStartingEventHandler::create(Box::new(
@@ -2385,12 +2524,15 @@ pub fn attach_to_webview(
                                         eprintln!("could not check malware blocklist: {error}");
                                     }
                                 }
+                                let cosmetic_url = navigation_privacy
+                                    .upgrade_request_url(&url)
+                                    .unwrap_or(url);
                                 install_cosmetic_script(
                                     &core,
                                     &navigation_service,
                                     &navigation_scripts,
                                     "main",
-                                    &url,
+                                    &cosmetic_url,
                                     true,
                                 );
                                 Ok(())
@@ -2452,6 +2594,7 @@ pub fn attach_to_webview(
                         match core.cast::<ICoreWebView2_4>() {
                             Ok(core_4) => {
                                 let frame_service = cosmetic_service.clone();
+                                let frame_privacy = privacy.clone();
                                 let frame_scripts = cosmetic_scripts.clone();
                                 let frame_handler = FrameCreatedEventHandler::create(Box::new(
                                     move |sender, args| {
@@ -2466,6 +2609,7 @@ pub fn attach_to_webview(
                                             &core,
                                             frame,
                                             frame_service.clone(),
+                                            frame_privacy.clone(),
                                             frame_scripts.clone(),
                                         ) {
                                             eprintln!(
@@ -2628,6 +2772,7 @@ fn attach_frame_cosmetics(
     core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
     frame: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Frame,
     service: AdblockService,
+    privacy: PrivacyService,
     registered_scripts: CosmeticScriptRegistryRef,
 ) -> windows::core::Result<()> {
     use webview2_com::{
@@ -2648,6 +2793,7 @@ fn attach_frame_cosmetics(
     };
     let navigation_core = core.clone();
     let navigation_service = service.clone();
+    let navigation_privacy = privacy.clone();
     let navigation_scripts = registered_scripts.clone();
     let navigation_key = frame_id.clone();
     let navigation_handler =
@@ -2657,12 +2803,14 @@ fn attach_frame_cosmetics(
             };
             let mut uri = PWSTR::null();
             unsafe { args.Uri(&mut uri)? };
+            let url = take_pwstr(uri);
+            let cosmetic_url = navigation_privacy.upgrade_request_url(&url).unwrap_or(url);
             install_cosmetic_script(
                 &navigation_core,
                 &navigation_service,
                 &navigation_scripts,
                 &navigation_key,
-                &take_pwstr(uri),
+                &cosmetic_url,
                 false,
             );
             Ok(())
@@ -2729,6 +2877,7 @@ fn attach_frame_cosmetics(
     if let Ok(frame_7) = frame.cast::<ICoreWebView2Frame7>() {
         let nested_core = core.clone();
         let nested_service = service.clone();
+        let nested_privacy = privacy.clone();
         let nested_scripts = registered_scripts.clone();
         let child_handler = FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else {
@@ -2739,6 +2888,7 @@ fn attach_frame_cosmetics(
                 &nested_core,
                 child,
                 nested_service.clone(),
+                nested_privacy.clone(),
                 nested_scripts.clone(),
             ) {
                 eprintln!("could not attach nested cosmetic frame handler: {error}");
@@ -2807,6 +2957,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blocked_counter_maps_stay_bounded_as_hosts_accumulate() {
+        let mut counts = HashMap::new();
+        let existing = blocked_counter(&mut counts, "existing.example".to_string());
+        existing.store(7, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(
+            &existing,
+            &blocked_counter(&mut counts, "existing.example".to_string())
+        ));
+
+        for index in 0..MAX_BLOCKED_COUNT_HOSTS_PER_SHARD - 1 {
+            blocked_counter(&mut counts, format!("host-{index}.example"));
+        }
+        assert_eq!(counts.len(), MAX_BLOCKED_COUNT_HOSTS_PER_SHARD);
+
+        let new_counter = blocked_counter(&mut counts, "new.example".to_string());
+        assert_eq!(counts.len(), MAX_BLOCKED_COUNT_HOSTS_PER_SHARD);
+        assert!(counts.contains_key("new.example"));
+        assert_eq!(new_counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pruning_blocked_counts_keeps_only_hosts_of_open_tabs() {
+        let service = AdblockService::new();
+        for host in ["open.example", "closed.example"] {
+            let counter = blocked_counter(
+                &mut service.0.blocked_counts[blocked_count_shard(host)]
+                    .lock()
+                    .expect("lock blocked counter shard"),
+                host.to_string(),
+            );
+            counter.store(4, Ordering::Relaxed);
+        }
+
+        service
+            .prune_blocked_counts(&HashSet::from(["open.example".to_string()]))
+            .expect("prune closed hosts");
+
+        assert_eq!(
+            service
+                .status("open.example")
+                .expect("read open host status")
+                .blocked_count,
+            4
+        );
+        assert_eq!(
+            service
+                .status("closed.example")
+                .expect("read closed host status")
+                .blocked_count,
+            0
+        );
+    }
+
+    #[test]
     fn ignores_non_cosmetic_webview_messages() {
         let ipc_payload = serde_json::to_string(r#"{"cmd":"invoke","payload":{}}"#)
             .expect("encode string-valued IPC payload");
@@ -2863,6 +3067,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
 
@@ -3087,6 +3292,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
 
@@ -3107,6 +3313,19 @@ mod tests {
         assert!(!script.contains("/sponsored/i"));
         assert!(script.contains("requestAnimationFrame"));
         assert!(!script.contains("__EEFI_RULES__"));
+    }
+
+    #[test]
+    fn invalid_procedural_rule_does_not_discard_valid_rules() {
+        let resources = build_engine("news.example.test##.ad:has-text(Sponsored):remove()")
+            .url_cosmetic_resources("https://news.example.test/article");
+        let mut candidates = resources.procedural_actions.into_iter().collect::<Vec<_>>();
+        candidates.push("{invalid json".to_string());
+
+        let actions = parse_procedural_actions(candidates);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].selector, ".ad");
+        assert_eq!(actions[0].has_text, ["Sponsored"]);
     }
 
     #[test]
@@ -3136,6 +3355,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
         let registry = std::rc::Rc::new(std::cell::RefCell::new(CosmeticScriptRegistry::default()));
@@ -3206,6 +3426,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
 
@@ -3291,6 +3512,7 @@ mod tests {
             preference_lock: Mutex::new(()),
             global_preference_changed: AtomicBool::new(false),
             modified_sites: Mutex::new(std::collections::HashSet::new()),
+            custom_filter_config_changed: AtomicBool::new(false),
             preferences_loaded: AtomicBool::new(false),
         }));
         service
@@ -3333,20 +3555,37 @@ mod tests {
         service
             .set_site_allowed("local.example.test", true)
             .expect("allow local site");
+        let live_config = CustomFilterConfig {
+            list_urls: vec!["https://live.example.test/list.txt".to_string()],
+            user_rules: "||live-rule.example.test^".to_string(),
+        };
+        service
+            .set_custom_filter_config(live_config.clone())
+            .expect("preserve custom filter save");
         let persisted_sites = [
             "override.example.test".to_string(),
             "saved.example.test".to_string(),
         ]
         .into_iter()
         .collect();
+        let persisted_config = CustomFilterConfig {
+            list_urls: vec!["https://stale.example.test/list.txt".to_string()],
+            user_rules: "||stale-rule.example.test^".to_string(),
+        };
         service
-            .restore_preferences(true, persisted_sites, CustomFilterConfig::default())
+            .restore_preferences(true, persisted_sites, persisted_config)
             .expect("restore stale preferences");
         assert!(!service.0.enabled.load(Ordering::Relaxed));
         let sites = service.0.allowed_sites.read().expect("allowlist lock");
         assert!(sites.contains("local.example.test"));
         assert!(sites.contains("saved.example.test"));
         assert!(!sites.contains("override.example.test"));
+        assert_eq!(
+            service
+                .custom_filter_config()
+                .expect("read custom filter config"),
+            live_config
+        );
     }
 
     #[test]
@@ -3354,6 +3593,31 @@ mod tests {
         assert!(normalize_host("example.test").is_ok());
         assert!(normalize_host("https://example.test/").is_err());
         assert!(normalize_host("example.test:8443").is_err());
+    }
+
+    #[test]
+    fn invalid_persisted_preferences_fall_back_to_defaults() {
+        let connection = Connection::open_in_memory().expect("open in-memory database");
+        connection
+            .execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE site_permissions (host TEXT, adblock_allowed INTEGER);",
+            )
+            .expect("create preference tables");
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES
+                 ('adblock.enabled', 'invalid'),
+                 ('adblock.custom_list_urls', '{malformed json');",
+                [],
+            )
+            .expect("save invalid preferences");
+
+        let (enabled, allowed_sites, config) =
+            load_preferences(&connection).expect("load preferences with invalid values");
+        assert!(enabled);
+        assert!(allowed_sites.is_empty());
+        assert_eq!(config, CustomFilterConfig::default());
     }
 
     #[test]
@@ -3413,6 +3677,36 @@ mod tests {
     }
 
     #[test]
+    fn startup_sweep_removes_only_orphaned_cache_artifacts() {
+        let directory = tempfile::tempdir().expect("temporary filter cache");
+        for file_name in [
+            ".engine.bin.123.4.tmp",
+            ".custom-filter-lists.json.123.5.tmp",
+            "custom-filter-lists.corrupt-123456.json",
+        ] {
+            std::fs::write(directory.path().join(file_name), "orphan")
+                .expect("write orphaned cache artifact");
+        }
+        for file_name in ["unrelated.tmp", "custom-filter-lists.corrupt-bad.json"] {
+            std::fs::write(directory.path().join(file_name), "keep")
+                .expect("write unrelated cache file");
+        }
+        std::fs::create_dir(directory.path().join(".directory.123.6.tmp"))
+            .expect("create similarly named directory");
+
+        assert_eq!(
+            sweep_orphaned_cache_files(directory.path()).expect("sweep cache artifacts"),
+            3
+        );
+        assert!(directory.path().join("unrelated.tmp").exists());
+        assert!(directory
+            .path()
+            .join("custom-filter-lists.corrupt-bad.json")
+            .exists());
+        assert!(directory.path().join(".directory.123.6.tmp").is_dir());
+    }
+
+    #[test]
     fn atomic_cache_writes_replace_existing_files() {
         let directory = tempfile::tempdir().expect("temporary filter cache");
         let cache_path = directory.path().join("custom-filter-lists.json");
@@ -3445,6 +3739,18 @@ mod tests {
             filter_cache_is_stale(directory.path(), &CustomFilterConfig::default())
                 .expect("detect invalid cached list")
         );
+    }
+
+    #[test]
+    fn future_cache_mtime_is_stale() {
+        let now = SystemTime::now();
+
+        assert!(cache_entry_is_stale(now, now + Duration::from_secs(1)));
+        assert!(!cache_entry_is_stale(
+            now,
+            now - FILTER_UPDATE_INTERVAL + Duration::from_secs(1)
+        ));
+        assert!(cache_entry_is_stale(now, now - FILTER_UPDATE_INTERVAL));
     }
 
     #[test]

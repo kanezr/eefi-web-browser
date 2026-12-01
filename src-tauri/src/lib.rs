@@ -8,11 +8,62 @@ mod tabs;
 mod update_apply;
 mod updater;
 
+use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use tauri::{Manager, WebviewUrl, WindowEvent};
+use url::Url;
+
+async fn run_exit_cleanup_with_timeout<T>(
+    duration: std::time::Duration,
+    cleanup: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    tokio::time::timeout(duration, cleanup).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageStatus {
+    adblock: adblock::AdblockStatus,
+    oneko: oneko::OnekoSettings,
+    bookmarked: bool,
+}
+
+#[tauri::command]
+async fn page_status(
+    url: String,
+    adblock: tauri::State<'_, adblock::AdblockService>,
+    storage: tauri::State<'_, storage::StorageService>,
+) -> Result<PageStatus, String> {
+    let parsed_url = Url::parse(&url).ok();
+    let host = parsed_url
+        .as_ref()
+        .and_then(Url::host_str)
+        .unwrap_or_default()
+        .to_string();
+    let adblock_status = adblock.status(&host)?;
+    let oneko_host = if host.is_empty() { None } else { Some(host) };
+    let oneko_settings = oneko::settings_for_host(oneko_host, storage.inner()).await?;
+    let bookmarked = if parsed_url
+        .as_ref()
+        .map_or(false, |url| matches!(url.scheme(), "http" | "https"))
+    {
+        let bookmark_url = url;
+        storage
+            .with_connection(move |connection| storage::is_bookmarked(connection, &bookmark_url))
+            .await?
+    } else {
+        false
+    };
+
+    Ok(PageStatus {
+        adblock: adblock_status,
+        oneko: oneko_settings,
+        bookmarked,
+    })
+}
 
 pub fn run() {
     let app = tauri::Builder::default()
@@ -36,6 +87,12 @@ pub fn run() {
             let database_path = app.path().app_data_dir()?.join("eefi-browser.sqlite3");
             let storage_service = storage::StorageService::new(database_path);
             app.manage(storage_service.clone());
+            let privacy = app.state::<privacy::PrivacyService>().inner().clone();
+            tauri::async_runtime::block_on(privacy::ensure_preferences_loaded(
+                &storage_service,
+                &privacy,
+            ))
+            .map_err(std::io::Error::other)?;
             adblock::start_filter_updates(adblock_service, adblock_directory, storage_service);
             let download_directory = app.path().download_dir()?;
             std::fs::create_dir_all(&download_directory)?;
@@ -56,7 +113,6 @@ pub fn run() {
             let storage = app.state::<storage::StorageService>().inner().clone();
             let download_location = app.state::<storage::DownloadLocation>().inner().clone();
             let adblock = app.state::<adblock::AdblockService>().inner().clone();
-            let privacy = app.state::<privacy::PrivacyService>().inner().clone();
             let tab_sleep_policy = tabs::TabSleepPolicy::default();
             app.manage(tab_sleep_policy.clone());
             tabs::start_tab_sleep_monitor(
@@ -64,6 +120,7 @@ pub fn run() {
                 state.clone(),
                 app.state::<tabs::BrowserWindowStates>().inner().clone(),
                 storage.clone(),
+                adblock.clone(),
                 tab_sleep_policy,
             );
             let initial_tab = tabs::TabInfo {
@@ -136,11 +193,13 @@ pub fn run() {
             tabs::go_back,
             tabs::go_forward,
             tabs::reload,
+            tabs::hard_reload,
             tabs::stop,
             tabs::go_home,
             tabs::resize_active_view,
             tabs::tab_sleep_timeout_get,
             tabs::tab_sleep_timeout_set,
+            page_status,
             adblock::adblock_status,
             adblock::adblock_set_enabled,
             adblock::adblock_set_site_allowed,
@@ -216,33 +275,38 @@ pub fn run() {
                 .clone();
             let cleanup_finished = exit_cleanup_finished.clone();
             tauri::async_runtime::spawn(async move {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    tabs::flush_session_on_exit(&app_handle),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => eprintln!("could not flush browser session on exit: {error}"),
-                    Err(_) => eprintln!("timed out flushing browser session on exit"),
-                }
-                match privacy::ensure_preferences_loaded(&storage, &privacy).await {
-                    Ok(()) if privacy.clear_cookies_on_exit() => {
-                        match app_handle.get_webview("main") {
-                            Some(webview) => {
-                                if let Err(error) =
-                                    privacy::clear_profile_data(webview, true, true).await
-                                {
-                                    eprintln!("could not clear browsing data on exit: {error}");
-                                }
-                            }
-                            None => eprintln!(
-                                "could not clear browsing data on exit: main webview missing"
-                            ),
+                match run_exit_cleanup_with_timeout(std::time::Duration::from_secs(5), async {
+                    match tabs::flush_session_on_exit(&app_handle).await {
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("could not flush browser session on exit: {error}")
                         }
                     }
+                    match privacy::ensure_preferences_loaded(&storage, &privacy).await {
+                        Ok(()) if privacy.clear_cookies_on_exit() => {
+                            match app_handle.get_webview("main") {
+                                Some(webview) => {
+                                    if let Err(error) =
+                                        privacy::clear_profile_data(webview, true, true).await
+                                    {
+                                        eprintln!("could not clear browsing data on exit: {error}");
+                                    }
+                                }
+                                None => eprintln!(
+                                    "could not clear browsing data on exit: main webview missing"
+                                ),
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("could not load exit privacy settings: {error}")
+                        }
+                    }
+                })
+                .await
+                {
                     Ok(()) => {}
-                    Err(error) => eprintln!("could not load exit privacy settings: {error}"),
+                    Err(_) => eprintln!("timed out browser exit cleanup"),
                 }
                 cleanup_finished.store(true, Ordering::Release);
                 app_handle.exit(0);
@@ -253,4 +317,27 @@ pub fn run() {
 
 pub fn run_update_helper() -> bool {
     update_apply::run_if_requested()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_exit_cleanup_with_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn exit_cleanup_timeout_bounds_the_whole_cleanup() {
+        let completed = tauri::async_runtime::block_on(run_exit_cleanup_with_timeout(
+            Duration::from_millis(10),
+            async {
+                futures_util::future::pending::<()>().await;
+            },
+        ));
+        assert!(completed.is_err());
+
+        let completed = tauri::async_runtime::block_on(run_exit_cleanup_with_timeout(
+            Duration::from_secs(1),
+            async { 42 },
+        ));
+        assert_eq!(completed.expect("cleanup completed"), 42);
+    }
 }

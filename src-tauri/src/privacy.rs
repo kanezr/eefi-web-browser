@@ -31,7 +31,7 @@ struct PrivacyInner {
     preferences_loaded: AtomicBool,
     preference_lock: Mutex<()>,
     site_permissions: RwLock<HashSet<(String, String)>>,
-    site_permissions_changed: AtomicBool,
+    modified_site_permissions: Mutex<HashSet<(String, String)>>,
     site_permissions_loaded: AtomicBool,
     site_permissions_lock: Mutex<()>,
 }
@@ -140,13 +140,20 @@ impl PrivacyService {
             .site_permissions_lock
             .lock()
             .map_err(|_| "site permission lock is poisoned".to_string())?;
-        if !self.0.site_permissions_changed.load(Ordering::Relaxed) {
-            self.0
-                .site_permissions
-                .write()
-                .map_err(|_| "site permission map is poisoned".to_string())?
-                .extend(permissions);
-        }
+        let modified_permissions = self
+            .0
+            .modified_site_permissions
+            .lock()
+            .map_err(|_| "modified site permission set is poisoned".to_string())?;
+        self.0
+            .site_permissions
+            .write()
+            .map_err(|_| "site permission map is poisoned".to_string())?
+            .extend(
+                permissions
+                    .into_iter()
+                    .filter(|permission| !modified_permissions.contains(permission)),
+            );
         self.0
             .site_permissions_loaded
             .store(true, Ordering::Relaxed);
@@ -171,13 +178,15 @@ impl PrivacyService {
             .map_err(|_| "site permission map is poisoned".to_string())?;
         let grant = (origin.to_string(), permission.to_string());
         if allowed {
-            permissions.insert(grant);
+            permissions.insert(grant.clone());
         } else {
             permissions.remove(&grant);
         }
         self.0
-            .site_permissions_changed
-            .store(true, Ordering::Relaxed);
+            .modified_site_permissions
+            .lock()
+            .map_err(|_| "modified site permission set is poisoned".to_string())?
+            .insert(grant);
         Ok(())
     }
 
@@ -235,7 +244,10 @@ fn load_privacy_boolean(connection: &Connection, key: &str) -> Result<bool, Stri
     match value.as_deref() {
         None | Some("false") => Ok(false),
         Some("true") => Ok(true),
-        Some(_) => Err(format!("stored privacy preference {key} is invalid")),
+        Some(_) => {
+            eprintln!("stored privacy preference {key} is invalid; defaulting to false");
+            Ok(false)
+        }
     }
 }
 
@@ -329,11 +341,40 @@ fn upgrade_http_url(request_url: &str) -> Option<String> {
     if url.scheme() != "http" {
         return None;
     }
+    if is_local_or_private_host(&url) {
+        return None;
+    }
     url.set_scheme("https").ok()?;
     if url.port() == Some(80) {
         url.set_port(None).ok()?;
     }
     Some(url.to_string())
+}
+
+fn is_local_or_private_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "local"
+                || host.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(host)) => {
+            let octets = host.octets();
+            octets[0] == 127
+                || octets[0] == 10
+                || octets[0] == 172 && (16..=31).contains(&octets[1])
+                || octets[0] == 192 && octets[1] == 168
+                || octets[0] == 169 && octets[1] == 254
+        }
+        Some(url::Host::Ipv6(host)) => {
+            host == std::net::Ipv6Addr::LOCALHOST
+                || (host.segments()[0] & 0xfe00) == 0xfc00
+                || (host.segments()[0] & 0xffc0) == 0xfe80
+        }
+        None => false,
+    }
 }
 
 #[tauri::command]
@@ -589,6 +630,29 @@ mod tests {
     }
 
     #[test]
+    fn https_only_does_not_upgrade_local_or_private_hosts() {
+        for url in [
+            "http://localhost:1420/fixture",
+            "http://dev.localhost:3000/",
+            "http://server.local/",
+            "http://127.0.0.1:1420/",
+            "http://10.0.0.8/",
+            "http://172.16.0.8/",
+            "http://192.168.1.20/",
+            "http://169.254.10.20/",
+            "http://[::1]:1420/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+        ] {
+            assert_eq!(
+                upgrade_http_url(url),
+                None,
+                "HTTPS-only must preserve local URL {url}"
+            );
+        }
+    }
+
+    #[test]
     fn service_upgrades_requests_only_when_enabled() {
         let service = PrivacyService::default();
         assert_eq!(service.upgrade_request_url("http://example.com/"), None);
@@ -634,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_preference_is_loaded_and_validated() {
+    fn persisted_preference_defaults_invalid_values_to_disabled() {
         let connection = Connection::open_in_memory().expect("open in-memory database");
         connection
             .execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
@@ -643,7 +707,7 @@ mod tests {
         set_setting(&connection, "privacy.https_only", "true").expect("save setting");
         assert!(load_https_only(&connection).expect("load enabled preference"));
         set_setting(&connection, "privacy.https_only", "invalid").expect("save invalid setting");
-        assert!(load_https_only(&connection).is_err());
+        assert!(!load_https_only(&connection).expect("default invalid preference"));
         set_setting(&connection, "privacy.block_third_party_cookies", "true")
             .expect("save third-party cookie preference");
         assert!(load_block_third_party_cookies(&connection).expect("load cookie preference"));
@@ -706,5 +770,37 @@ mod tests {
         assert!(!service
             .site_permission_allowed("https://example.com", "camera")
             .expect("read revoked camera permission"));
+    }
+
+    #[test]
+    fn restoring_permissions_merges_with_changes_made_during_load() {
+        let service = PrivacyService::default();
+        service
+            .set_site_permission("https://example.com", "camera", true)
+            .expect("allow new camera grant");
+        service
+            .set_site_permission("https://revoked.example", "microphone", false)
+            .expect("deny persisted microphone grant");
+
+        let mut persisted = HashSet::new();
+        persisted.insert(("https://example.com".to_string(), "camera".to_string()));
+        persisted.insert(("https://example.org".to_string(), "microphone".to_string()));
+        persisted.insert((
+            "https://revoked.example".to_string(),
+            "microphone".to_string(),
+        ));
+        service
+            .restore_site_permissions(persisted)
+            .expect("merge persisted permissions");
+
+        assert!(service
+            .site_permission_allowed("https://example.com", "camera")
+            .expect("read concurrent camera grant"));
+        assert!(service
+            .site_permission_allowed("https://example.org", "microphone")
+            .expect("read unrelated persisted grant"));
+        assert!(!service
+            .site_permission_allowed("https://revoked.example", "microphone")
+            .expect("read revoked persisted grant"));
     }
 }

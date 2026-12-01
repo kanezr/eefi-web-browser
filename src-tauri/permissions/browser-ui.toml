@@ -38,6 +38,7 @@ permissions = [
   "allow-resize-active-view",
   "allow-tab-sleep-timeout-get",
   "allow-tab-sleep-timeout-set",
+  "allow-page-status",
   "allow-adblock-status",
   "allow-adblock-set-enabled",
   "allow-adblock-set-site-allowed",

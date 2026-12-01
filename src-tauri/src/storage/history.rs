@@ -10,6 +10,9 @@ pub fn record_history(
     visited_at: i64,
 ) -> Result<(), String> {
     let url = valid_web_url(url)?;
+    if url.len() > 4096 {
+        return Err("History URL is too long.".to_string());
+    }
     let title = title.chars().take(512).collect::<String>();
     connection
         .execute(
