@@ -151,7 +151,7 @@ fn resolve_download_prompt_on_current_thread(
     apply_result.and(cancel_result).and(complete_result)
 }
 
-pub fn control_download_operation(
+pub async fn control_download_operation(
     app: &AppHandle,
     runtime: &DownloadRuntime,
     path: &str,
@@ -177,7 +177,7 @@ pub fn control_download_operation(
             }
         };
         let action = action.to_string();
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         if let Err(error) = page.with_webview(move |_| {
             let result = DOWNLOAD_OPERATIONS.with(|operations| {
                 let operations = operations.borrow();
@@ -206,7 +206,7 @@ pub fn control_download_operation(
             clear_cancel_marker();
             return Err(format!("could not schedule download control: {error}"));
         }
-        let result = match receiver.recv() {
+        let result = match receiver.await {
             Ok(result) => result,
             Err(error) => {
                 clear_cancel_marker();
@@ -229,7 +229,7 @@ pub fn control_download_operation(
     }
 }
 
-pub fn resolve_download_prompt(
+pub async fn resolve_download_prompt(
     app: &AppHandle,
     runtime: &DownloadRuntime,
     id: &str,
@@ -243,7 +243,7 @@ pub fn resolve_download_prompt(
             .ok_or_else(|| "The download's browser tab is no longer available.".to_string())?;
         let runtime = runtime.clone();
         let id = id.to_string();
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         page.with_webview(move |_| {
             let result = resolve_download_prompt_on_current_thread(&runtime, &id, path);
             if sender.send(result).is_err() {
@@ -252,7 +252,7 @@ pub fn resolve_download_prompt(
         })
         .map_err(|error| format!("could not schedule download save prompt: {error}"))?;
         receiver
-            .recv()
+            .await
             .map_err(|error| format!("could not receive download save prompt result: {error}"))?
     }
 
@@ -330,6 +330,13 @@ pub struct TabInfo {
     pub url: String,
     pub group_id: Option<String>,
     pub sleeping: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabStateSnapshot {
+    pub tabs: Vec<TabInfo>,
+    pub active_tab_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -671,6 +678,7 @@ pub fn start_tab_sleep_monitor(
     normal_state: BrowserState,
     window_states: BrowserWindowStates,
     storage: StorageService,
+    adblock: AdblockService,
     policy: TabSleepPolicy,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -688,9 +696,6 @@ pub fn start_tab_sleep_monitor(
         loop {
             interval.tick().await;
             let timeout_seconds = policy.timeout_seconds();
-            if timeout_seconds == 0 {
-                continue;
-            }
             let mut states = vec![normal_state.clone()];
             match window_states.all() {
                 Ok(additional_states) => states.extend(additional_states),
@@ -698,6 +703,26 @@ pub fn start_tab_sleep_monitor(
                     eprintln!("could not inspect browser windows for sleeping tabs: {error}");
                     continue;
                 }
+            }
+            let mut active_hosts = HashSet::new();
+            let mut state_pruning_succeeded = true;
+            for state in &states {
+                match prune_tab_runtime_maps(state) {
+                    Ok(hosts) => active_hosts.extend(hosts),
+                    Err(error) => {
+                        eprintln!("could not prune browser tab runtime state: {error}");
+                        state_pruning_succeeded = false;
+                        break;
+                    }
+                }
+            }
+            if state_pruning_succeeded {
+                if let Err(error) = adblock.prune_blocked_counts(&active_hosts) {
+                    eprintln!("could not prune ad blocker counters: {error}");
+                }
+            }
+            if timeout_seconds == 0 {
+                continue;
             }
             let app_for_tick = app.clone();
             if let Err(error) = app.run_on_main_thread(move || {
@@ -710,6 +735,27 @@ pub fn start_tab_sleep_monitor(
             }
         }
     });
+}
+
+fn prune_tab_runtime_maps(state: &BrowserState) -> Result<HashSet<String>, String> {
+    let mut data = state
+        .0
+        .lock()
+        .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+    let active_tab_ids = data
+        .tabs
+        .iter()
+        .map(|tab| tab.id.clone())
+        .collect::<HashSet<_>>();
+    data.navigation_generations
+        .retain(|tab_id, _| active_tab_ids.contains(tab_id));
+    Ok(data
+        .tabs
+        .iter()
+        .filter_map(|tab| Url::parse(&tab.url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .filter_map(|url| url.host_str().map(str::to_ascii_lowercase))
+        .collect())
 }
 
 fn state_for_window(
@@ -816,7 +862,7 @@ pub async fn detach_tab_to_new_window(
     download_location: State<'_, DownloadLocation>,
     adblock_service: State<'_, AdblockService>,
     privacy_service: State<'_, PrivacyService>,
-) -> Result<String, String> {
+) -> Result<TabStateSnapshot, String> {
     let source_state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -887,7 +933,7 @@ pub async fn detach_tab_to_new_window(
         }
     }
 
-    if let Err(error) = close_tab_for_state(
+    let snapshot = match close_tab_for_state(
         &app,
         &tab_id,
         &source_state,
@@ -897,10 +943,13 @@ pub async fn detach_tab_to_new_window(
         privacy_service.inner(),
         false,
     ) {
-        close_secondary_window(&app, window_states.inner(), &target_label);
-        return Err(error);
-    }
-    Ok(target_label)
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            close_secondary_window(&app, window_states.inner(), &target_label);
+            return Err(error);
+        }
+    };
+    Ok(snapshot)
 }
 
 fn close_secondary_window(app: &AppHandle, window_states: &BrowserWindowStates, label: &str) {
@@ -1582,7 +1631,7 @@ pub async fn resolve_download_save_path(
     let prompt = runtime.prompt_info(&prompt_id)?;
     if let Some(path) = path.as_deref() {
         if path.len() > 4096 || !Path::new(path).is_absolute() {
-            resolve_download_prompt(&app, &runtime, &prompt_id, None)?;
+            resolve_download_prompt(&app, &runtime, &prompt_id, None).await?;
             return Err("The selected download location is invalid.".to_string());
         }
         if !prompt.is_private {
@@ -1594,7 +1643,8 @@ pub async fn resolve_download_save_path(
                 })
                 .await
             {
-                if let Err(cancel_error) = resolve_download_prompt(&app, &runtime, &prompt_id, None)
+                if let Err(cancel_error) =
+                    resolve_download_prompt(&app, &runtime, &prompt_id, None).await
                 {
                     eprintln!(
                         "could not cancel download after saving its record failed: {cancel_error}"
@@ -1605,7 +1655,7 @@ pub async fn resolve_download_save_path(
         }
     }
 
-    resolve_download_prompt(&app, &runtime, &prompt_id, path.clone())?;
+    resolve_download_prompt(&app, &runtime, &prompt_id, path.clone()).await?;
     if path.is_some() && !prompt.is_private {
         emit_download_changed(&app);
     }
@@ -1782,6 +1832,17 @@ fn list_tabs_for_state(state: &BrowserState) -> Result<Vec<TabInfo>, String> {
         .lock()
         .map_err(|_| "browser tab state lock is poisoned".to_string())?;
     Ok(data.tabs.clone())
+}
+
+fn tab_state_snapshot_for_state(state: &BrowserState) -> Result<TabStateSnapshot, String> {
+    let data = state
+        .0
+        .lock()
+        .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+    Ok(TabStateSnapshot {
+        tabs: data.tabs.clone(),
+        active_tab_id: data.active_tab_id.clone(),
+    })
 }
 
 #[tauri::command]
@@ -2738,34 +2799,63 @@ pub async fn restore_session(
         .iter()
         .position(|tab| tab.active)
         .unwrap_or_default();
+    let mut restored_tabs: Vec<(usize, String)> = Vec::new();
     let first = &saved_session.tabs[0];
-    let first_url = safe_session_url(&first.url)?;
-    {
-        let mut data = state
-            .0
-            .lock()
-            .map_err(|_| "browser tab state lock is poisoned".to_string())?;
-        let tab = data
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.id == "1")
-            .ok_or_else(|| "initial browser tab is missing".to_string())?;
-        tab.title = first.title.chars().take(512).collect();
-        tab.url = first_url.to_string();
-        tab.group_id = first.group_id.clone();
-        data.revision = data.revision.saturating_add(1);
-    }
-    if first_url.as_str() != "about:blank" {
-        app.get_webview(&state.page_label("1"))
-            .ok_or_else(|| "initial browser tab webview is missing".to_string())?
-            .navigate(first_url)
-            .map_err(|error| format!("could not restore initial tab: {error}"))?;
+    match safe_session_url(&first.url) {
+        Ok(first_url) => {
+            let navigate_result = if first_url.as_str() == "about:blank" {
+                Ok(())
+            } else {
+                match app.get_webview(&state.page_label("1")) {
+                    Some(webview) => webview
+                        .navigate(first_url.clone())
+                        .map_err(|error| format!("could not restore initial tab: {error}")),
+                    None => Err("initial browser tab webview is missing".to_string()),
+                }
+            };
+            match navigate_result {
+                Ok(()) => {
+                    {
+                        let mut data = state
+                            .0
+                            .lock()
+                            .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+                        let tab = data
+                            .tabs
+                            .iter_mut()
+                            .find(|tab| tab.id == "1")
+                            .ok_or_else(|| "initial browser tab is missing".to_string())?;
+                        tab.title = first.title.chars().take(512).collect();
+                        tab.url = first_url.to_string();
+                        tab.group_id = first.group_id.clone();
+                        data.revision = data.revision.saturating_add(1);
+                    }
+                    restored_tabs.push((0, "1".to_string()));
+                }
+                Err(error) => eprintln!(
+                    "could not restore saved tab at position 0 ({:?}); skipping tab: {error}",
+                    first.title
+                ),
+            }
+        }
+        Err(error) => eprintln!(
+            "could not restore saved tab at position 0 ({:?}); skipping tab: {error}",
+            first.title
+        ),
     }
 
-    let mut tab_ids = vec!["1".to_string()];
-    for saved in saved_session.tabs.iter().skip(1) {
-        let url = safe_session_url(&saved.url)?;
-        let tab = create_tab_internal(
+    for (position, saved) in saved_session.tabs.iter().enumerate().skip(1) {
+        let url = match safe_session_url(&saved.url) {
+            Ok(url) => url,
+            Err(error) => {
+                eprintln!(
+                    "could not restore saved tab at position {position} ({:?}); skipping tab: {error}",
+                    saved.title
+                );
+                continue;
+            }
+        };
+        match create_tab_internal(
             app.clone(),
             state.clone(),
             storage.inner().clone(),
@@ -2776,21 +2866,30 @@ pub async fn restore_session(
             saved.title.chars().take(512).collect(),
             saved.group_id.clone(),
         )
-        .await?;
-        tab_ids.push(tab.id);
+        .await
+        {
+            Ok(tab) => restored_tabs.push((position, tab.id)),
+            Err(error) => eprintln!(
+                "could not restore saved tab at position {position} ({:?}); skipping tab: {error}",
+                saved.title
+            ),
+        }
     }
-    let selected_id = tab_ids
-        .get(active_position)
-        .ok_or_else(|| "saved active tab is out of range".to_string())?;
-    activate_tab_internal(
-        &app,
-        selected_id,
-        &state,
-        storage.inner(),
-        download_location.inner(),
-        adblock.inner(),
-        privacy.inner(),
-    )?;
+    if let Some(selected_id) = restored_tab_id(&restored_tabs, active_position) {
+        if let Err(error) = activate_tab_internal(
+            &app,
+            &selected_id,
+            &state,
+            storage.inner(),
+            download_location.inner(),
+            adblock.inner(),
+            privacy.inner(),
+        ) {
+            eprintln!(
+                "could not activate restored tab {selected_id}; skipping active-tab selection: {error}"
+            );
+        }
+    }
     queue_session_save(app, state.clone());
     list_tabs_for_state(&state)
 }
@@ -3174,6 +3273,7 @@ fn rollback_tab_metadata(
     let was_active = data.active_tab_id.as_deref() == Some(tab_id);
     data.tabs.retain(|tab| tab.id != tab_id);
     data.inactive_since.remove(tab_id);
+    data.navigation_generations.remove(tab_id);
     if was_active {
         data.active_tab_id = previous_active.map(str::to_string);
         if let Some(previous_id) = previous_active {
@@ -3195,7 +3295,7 @@ pub async fn close_tab(
     download_location: State<'_, DownloadLocation>,
     adblock: State<'_, AdblockService>,
     privacy: State<'_, PrivacyService>,
-) -> Result<Vec<TabInfo>, String> {
+) -> Result<TabStateSnapshot, String> {
     let state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -3230,9 +3330,33 @@ fn close_tab_for_state(
     adblock: &AdblockService,
     privacy: &PrivacyService,
     should_remember_closed_tab: bool,
-) -> Result<Vec<TabInfo>, String> {
+) -> Result<TabStateSnapshot, String> {
     validate_tab_id(&tab_id)?;
-    let (was_active, was_sleeping, next_active, remaining, closed_tab) = {
+    let _lifecycle_guard = state
+        .1
+        .tab_lifecycle_lock
+        .lock()
+        .map_err(|_| "browser tab lifecycle lock is poisoned".to_string())?;
+    let was_sleeping = {
+        let data = state
+            .0
+            .lock()
+            .map_err(|_| "browser tab state lock is poisoned".to_string())?;
+        data.tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.sleeping)
+            .ok_or_else(|| "tab does not exist".to_string())?
+    };
+    if !was_sleeping {
+        let view = app
+            .get_webview(&state.page_label(&tab_id))
+            .ok_or_else(|| "tab webview does not exist".to_string())?;
+        view.close()
+            .map_err(|error| format!("could not close tab: {error}"))?;
+    }
+
+    let (was_active, next_active, closed_tab) = {
         let mut data = state
             .0
             .lock()
@@ -3245,27 +3369,15 @@ fn close_tab_for_state(
         let removed = data.tabs.remove(index);
         data.inactive_since.remove(tab_id);
         data.active_downloads.remove(tab_id);
+        data.navigation_generations.remove(tab_id);
         let was_active = data.active_tab_id.as_deref() == Some(&tab_id);
         if was_active {
             let next = data.tabs.get(index.min(data.tabs.len().saturating_sub(1)));
             data.active_tab_id = next.map(|tab| tab.id.clone());
         }
         data.revision = data.revision.saturating_add(1);
-        (
-            was_active,
-            removed.sleeping,
-            data.active_tab_id.clone(),
-            data.tabs.clone(),
-            removed,
-        )
+        (was_active, data.active_tab_id.clone(), removed)
     };
-    if !was_sleeping {
-        let view = app
-            .get_webview(&state.page_label(&tab_id))
-            .ok_or_else(|| "tab webview does not exist".to_string())?;
-        view.close()
-            .map_err(|error| format!("could not close tab: {error}"))?;
-    }
     if should_remember_closed_tab {
         let mut data = state
             .0
@@ -3275,7 +3387,7 @@ fn close_tab_for_state(
     }
     if was_active {
         if let Some(next_id) = next_active {
-            activate_tab_internal(
+            activate_tab_with_lifecycle_lock(
                 app,
                 &next_id,
                 state,
@@ -3287,7 +3399,7 @@ fn close_tab_for_state(
         }
     }
     queue_session_save(app.clone(), state.clone());
-    Ok(remaining)
+    tab_state_snapshot_for_state(state)
 }
 
 fn remember_closed_tab(data: &mut BrowserData, tab: TabInfo) {
@@ -3335,7 +3447,7 @@ pub async fn activate_tab(
     download_location: State<'_, DownloadLocation>,
     adblock: State<'_, AdblockService>,
     privacy: State<'_, PrivacyService>,
-) -> Result<(), String> {
+) -> Result<TabStateSnapshot, String> {
     let state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -3354,7 +3466,8 @@ pub async fn activate_tab(
             &download_location,
             &adblock,
             &privacy,
-        )
+        )?;
+        tab_state_snapshot_for_state(&state)
     })
     .await
     .map_err(|error| format!("tab activation worker failed: {error}"))?
@@ -3367,7 +3480,7 @@ pub fn reorder_tabs(
     order: Vec<String>,
     normal_state: State<'_, BrowserState>,
     window_states: State<'_, BrowserWindowStates>,
-) -> Result<(), String> {
+) -> Result<TabStateSnapshot, String> {
     let state = state_for_window(
         webview.window().label(),
         normal_state.inner(),
@@ -3398,8 +3511,9 @@ pub fn reorder_tabs(
     data.tabs = ordered;
     data.revision = data.revision.saturating_add(1);
     drop(data);
+    let snapshot = tab_state_snapshot_for_state(&state)?;
     queue_session_save(app, state);
-    Ok(())
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -3486,6 +3600,73 @@ pub fn reload(
 }
 
 #[tauri::command]
+pub fn hard_reload(
+    app: AppHandle,
+    webview: Webview<Wry>,
+    tab_id: String,
+    normal_state: State<'_, BrowserState>,
+    window_states: State<'_, BrowserWindowStates>,
+) -> Result<(), String> {
+    let state = state_for_window(
+        webview.window().label(),
+        normal_state.inner(),
+        window_states.inner(),
+    )?;
+    let view = get_tab_view(&app, &tab_id, &state)?;
+
+    #[cfg(windows)]
+    {
+        use std::sync::mpsc;
+
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows::core::HSTRING;
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        view.with_webview(move |platform| {
+            let callback_sender = sender.clone();
+            let dispatch_result = (|| -> Result<(), String> {
+                unsafe {
+                    let core = platform
+                        .controller()
+                        .CoreWebView2()
+                        .map_err(|error| format!("could not access WebView2: {error}"))?;
+                    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        move |result, _| {
+                            let result =
+                                result.map_err(|error| format!("hard reload failed: {error}"));
+                            if callback_sender.send(result).is_err() {
+                                eprintln!("could not receive hard reload result");
+                            }
+                            Ok(())
+                        },
+                    ));
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.reload"),
+                        &HSTRING::from(r#"{"ignoreCache":true}"#),
+                        &handler,
+                    )
+                    .map_err(|error| format!("could not start hard reload: {error}"))
+                }
+            })();
+            if let Err(error) = dispatch_result {
+                let _ = sender.send(Err(error));
+            }
+        })
+        .map_err(|error| format!("could not access browser webview: {error}"))?;
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("timed out waiting for hard reload: {error}"))??;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = view;
+        Err("Hard reload is supported only on Windows WebView2.".to_string())
+    }
+}
+
+#[tauri::command]
 pub fn stop(
     app: AppHandle,
     webview: Webview<Wry>,
@@ -3565,10 +3746,11 @@ pub fn resize_active_view(
     let view = app
         .get_webview(&state.page_label(&active_id))
         .ok_or_else(|| "active tab webview does not exist".to_string())?;
-    view.set_position(tauri::LogicalPosition::new(x, y))
-        .map_err(|error| format!("could not reposition active tab: {error}"))?;
-    view.set_size(tauri::LogicalSize::new(width, height))
-        .map_err(|error| format!("could not resize active tab: {error}"))
+    view.set_bounds(tauri::Rect {
+        position: tauri::LogicalPosition::new(x, y).into(),
+        size: tauri::LogicalSize::new(width, height).into(),
+    })
+    .map_err(|error| format!("could not set active tab bounds: {error}"))
 }
 
 fn get_tab_view(
@@ -3702,12 +3884,32 @@ fn activate_tab_internal(
     adblock_service: &AdblockService,
     privacy_service: &PrivacyService,
 ) -> Result<(), String> {
-    validate_tab_id(tab_id)?;
     let _lifecycle_guard = state
         .1
         .tab_lifecycle_lock
         .lock()
         .map_err(|_| "browser tab lifecycle lock is poisoned".to_string())?;
+    activate_tab_with_lifecycle_lock(
+        app,
+        tab_id,
+        state,
+        storage,
+        download_location,
+        adblock_service,
+        privacy_service,
+    )
+}
+
+fn activate_tab_with_lifecycle_lock(
+    app: &AppHandle,
+    tab_id: &str,
+    state: &BrowserState,
+    storage: &StorageService,
+    download_location: &DownloadLocation,
+    adblock_service: &AdblockService,
+    privacy_service: &PrivacyService,
+) -> Result<(), String> {
+    validate_tab_id(tab_id)?;
     let (should_wake, saved_tab) = {
         let data = state
             .0
@@ -4001,6 +4203,14 @@ fn safe_session_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+fn restored_tab_id(restored_tabs: &[(usize, String)], active_position: usize) -> Option<String> {
+    restored_tabs
+        .iter()
+        .find(|(position, _)| *position == active_position)
+        .or_else(|| restored_tabs.first())
+        .map(|(_, tab_id)| tab_id.clone())
+}
+
 fn is_http_url(value: &str) -> bool {
     Url::parse(value)
         .map(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
@@ -4076,8 +4286,9 @@ fn emit_download_changed(app: &AppHandle) {
 mod tests {
     use super::{
         assign_tab_to_group, idle_tabs_past_timeout, is_page_webview_label,
-        parse_tab_sleep_timeout, persist_pending_session_save, remember_closed_tab,
-        remove_cancelled_download_file, rollback_tab_metadata, update_tab_url, validate_find_query,
+        parse_tab_sleep_timeout, persist_pending_session_save, prune_tab_runtime_maps,
+        remember_closed_tab, remove_cancelled_download_file, restored_tab_id,
+        rollback_tab_metadata, safe_session_url, update_tab_url, validate_find_query,
         validate_group_details, validate_pdf_output_path, validate_tab_sleep_timeout, BrowserData,
         BrowserState, TabGroup, TabInfo, TabSleepPolicy, MAX_CLOSED_TABS,
     };
@@ -4094,6 +4305,32 @@ mod tests {
             group_id: None,
             sleeping: false,
         }
+    }
+
+    #[test]
+    fn restored_session_rejects_unsafe_saved_tab_urls() {
+        assert!(safe_session_url("javascript:alert(1)").is_err());
+        assert!(safe_session_url("ftp://example.com/file").is_err());
+        assert!(safe_session_url("not a url").is_err());
+        assert_eq!(
+            safe_session_url("https://example.com/")
+                .expect("HTTPS URL")
+                .as_str(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            safe_session_url("about:blank").expect("blank URL").as_str(),
+            "about:blank"
+        );
+    }
+
+    #[test]
+    fn restored_tab_selection_falls_back_after_skipped_tabs() {
+        let restored = vec![(0, "1".to_string()), (2, "3".to_string())];
+
+        assert_eq!(restored_tab_id(&restored, 1), Some("1".to_string()));
+        assert_eq!(restored_tab_id(&restored, 2), Some("3".to_string()));
+        assert_eq!(restored_tab_id(&[], 0), None);
     }
 
     #[test]
@@ -4163,7 +4400,10 @@ mod tests {
             revision: 2,
             page_visible: true,
             restore_attempted: false,
-            navigation_generations: std::collections::HashMap::new(),
+            navigation_generations: std::collections::HashMap::from([
+                ("1".to_string(), 3),
+                ("2".to_string(), 7),
+            ]),
         };
 
         assert!(rollback_tab_metadata(&mut data, "2", Some("1")));
@@ -4176,6 +4416,36 @@ mod tests {
             ["1"]
         );
         assert_eq!(data.active_tab_id.as_deref(), Some("1"));
+        assert_eq!(
+            data.navigation_generations.get("1"),
+            Some(&3),
+            "remaining tabs retain their navigation generation"
+        );
+        assert!(
+            !data.navigation_generations.contains_key("2"),
+            "closed tabs lose their navigation generation"
+        );
+    }
+
+    #[test]
+    fn pruning_runtime_maps_retains_only_open_tab_generations_and_hosts() {
+        let state = BrowserState::default();
+        state
+            .initialize(tab("1"), Vec::new())
+            .expect("initialize browser state");
+        {
+            let mut data = state.0.lock().expect("lock browser state");
+            data.tabs[0].url = "https://open.example/".to_string();
+            data.navigation_generations.insert("1".to_string(), 5);
+            data.navigation_generations.insert("closed".to_string(), 3);
+        }
+
+        let active_hosts = prune_tab_runtime_maps(&state).expect("prune closed tab runtime state");
+
+        assert_eq!(active_hosts, HashSet::from(["open.example".to_string()]));
+        let data = state.0.lock().expect("lock browser state");
+        assert_eq!(data.navigation_generations.get("1"), Some(&5));
+        assert!(!data.navigation_generations.contains_key("closed"));
     }
 
     #[test]

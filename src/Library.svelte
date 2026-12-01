@@ -134,11 +134,14 @@
   let downloadControlPending = $state<Record<number, boolean>>({});
   let userScripts = $state<UserScript[]>([]);
   let query = $state("");
+  let searchRequest = 0;
+  let searchTimeout: number | undefined;
   let error = $state("");
   let editId = $state<number | null>(null);
   let title = $state("");
   let url = $state("");
-  let folderId = $state("");
+  let bookmarkFolderFilter = $state("");
+  let editorFolderId = $state("");
   let onBar = $state(false);
   let newFolderName = $state("");
   let historyRange = $state("all");
@@ -149,6 +152,7 @@
   let clearingData = $state(false);
   let confirmDangerousId = $state<number | null>(null);
   let downloadDirectory = $state("");
+  let savedDownloadDirectory = $state("");
   let askWhereToSave = $state(false);
   let importing = $state(false);
   let scriptEditId = $state<number | null>(null);
@@ -221,30 +225,60 @@
     bookmarks.some((bookmark) => bookmark.url === currentUrl),
   );
 
-  async function loadBookmarks() {
+  async function loadBookmarks(
+    request = ++searchRequest,
+    searchQuery = query,
+    selectedFolderId = bookmarkFolderFilter,
+  ) {
+    if (request !== searchRequest) return;
     try {
-      const selectedFolder = folderId ? Number(folderId) : null;
-      bookmarks = await invoke<Bookmark[]>("bookmarks_list", {
-        query: query || null,
+      const selectedFolder = selectedFolderId ? Number(selectedFolderId) : null;
+      const results = await invoke<Bookmark[]>("bookmarks_list", {
+        query: searchQuery || null,
         barOnly: false,
         folderId: selectedFolder,
       });
-      folders = await invoke<Folder[]>("bookmark_folders");
+      if (request !== searchRequest) return;
+      bookmarks = results;
+      const loadedFolders = await invoke<Folder[]>("bookmark_folders");
+      if (request !== searchRequest) return;
+      folders = loadedFolders;
       onBookmarksChange();
     } catch (reason) {
-      reportError(reason);
+      if (request === searchRequest) reportError(reason);
     }
   }
 
-  async function loadHistory() {
+  async function loadHistory(request = ++searchRequest, searchQuery = query) {
+    if (request !== searchRequest) return;
     try {
-      history = await invoke<HistoryEntry[]>("history_list", {
-        query: query || null,
+      const results = await invoke<HistoryEntry[]>("history_list", {
+        query: searchQuery || null,
         limit: 500,
       });
+      if (request === searchRequest) history = results;
     } catch (reason) {
-      reportError(reason);
+      if (request === searchRequest) reportError(reason);
     }
+  }
+
+  function scheduleSearch(event: Event) {
+    query = (event.currentTarget as HTMLInputElement).value;
+    if (searchTimeout !== undefined) window.clearTimeout(searchTimeout);
+    const request = ++searchRequest;
+    const searchView = view;
+    const searchQuery = query;
+    const selectedFolderId = bookmarkFolderFilter;
+    const timeout = window.setTimeout(() => {
+      if (searchTimeout === timeout) searchTimeout = undefined;
+      if (request !== searchRequest) return;
+      if (searchView === "bookmarks") {
+        void loadBookmarks(request, searchQuery, selectedFolderId);
+      } else if (searchView === "history") {
+        void loadHistory(request, searchQuery);
+      }
+    }, 180);
+    searchTimeout = timeout;
   }
 
   async function loadDownloads() {
@@ -258,6 +292,7 @@
       downloads = items;
       downloadProgress = Object.fromEntries(progress.map((entry) => [entry.path, entry]));
       downloadDirectory = directory;
+      savedDownloadDirectory = directory;
       askWhereToSave = askPreference;
     } catch (reason) {
       reportError(reason);
@@ -728,6 +763,7 @@
       });
       customFiltersMessage = "Custom filters saved and applied.";
     } catch (reason) {
+      customFiltersMessage = "";
       reportError(reason);
     } finally {
       customFiltersSaving = false;
@@ -736,9 +772,11 @@
 
   $effect(() => {
     void view;
-    void query;
-    void folderId;
+    void bookmarkFolderFilter;
     if (view === "privacy") void currentUrl;
+    if (searchTimeout !== undefined) window.clearTimeout(searchTimeout);
+    searchTimeout = undefined;
+    searchRequest++;
     void loadView();
   });
 
@@ -794,7 +832,7 @@
     editId = null;
     title = "";
     url = "";
-    folderId = "";
+    editorFolderId = "";
     onBar = false;
   }
 
@@ -802,13 +840,13 @@
     editId = bookmark.id;
     title = bookmark.title;
     url = bookmark.url;
-    folderId = bookmark.folderId?.toString() ?? "";
+    editorFolderId = bookmark.folderId?.toString() ?? "";
     onBar = bookmark.onBar;
   }
 
   async function saveBookmark() {
     try {
-      const selectedFolder = folderId ? Number(folderId) : null;
+      const selectedFolder = editorFolderId ? Number(editorFolderId) : null;
       if (editId === null) {
         await invoke("bookmark_create", {
           title,
@@ -869,7 +907,8 @@
   async function removeFolder(id: number) {
     try {
       await invoke("bookmark_folder_delete", { id });
-      if (folderId === String(id)) folderId = "";
+      if (bookmarkFolderFilter === String(id)) bookmarkFolderFilter = "";
+      if (editorFolderId === String(id)) editorFolderId = "";
       await loadBookmarks();
     } catch (reason) {
       reportError(reason);
@@ -1000,11 +1039,14 @@
   }
 
   async function updateDownloadDirectory() {
+    const previous = savedDownloadDirectory;
     try {
       downloadDirectory = await invoke<string>("set_download_directory", {
         path: downloadDirectory,
       });
+      savedDownloadDirectory = downloadDirectory;
     } catch (reason) {
+      downloadDirectory = previous;
       reportError(reason);
     }
   }
@@ -1117,7 +1159,7 @@
 
   {#if view === "bookmarks"}
     <div class="library-toolbar">
-      <input class="library-search" bind:value={query} placeholder="Search bookmarks" aria-label="Search bookmarks" />
+      <input class="library-search" value={query} oninput={scheduleSearch} placeholder="Search bookmarks" aria-label="Search bookmarks" />
       {#if isHttpUrl(currentUrl)}
         <button class="primary-button" onclick={addCurrentPage}>
           {currentPageAlreadyBookmarked ? "Save current page again" : "Add current page"}
@@ -1132,10 +1174,10 @@
 
     <div class="library-columns">
       <aside class="folder-list">
-        <button class:chosen={!folderId} onclick={() => (folderId = "")}>All bookmarks</button>
+        <button class:chosen={!bookmarkFolderFilter} onclick={() => (bookmarkFolderFilter = "")}>All bookmarks</button>
         {#each folders as folder (folder.id)}
           <div class="folder-item">
-            <button class:chosen={folderId === String(folder.id)} onclick={() => (folderId = String(folder.id))}>
+            <button class:chosen={bookmarkFolderFilter === String(folder.id)} onclick={() => (bookmarkFolderFilter = String(folder.id))}>
               {folder.name}
             </button>
             <button class="quiet-button" aria-label={`Delete ${folder.name} folder`} onclick={() => void removeFolder(folder.id)}>×</button>
@@ -1153,7 +1195,7 @@
           <div class="editor-fields">
             <input bind:value={title} placeholder="Title" aria-label="Bookmark title" maxlength="512" required />
             <input bind:value={url} placeholder="https://example.com" aria-label="Bookmark URL" maxlength="4096" required />
-            <select bind:value={folderId} aria-label="Bookmark folder">
+            <select bind:value={editorFolderId} aria-label="Bookmark folder">
               <option value="">No folder</option>
               {#each folders as folder (folder.id)}<option value={String(folder.id)}>{folder.name}</option>{/each}
             </select>
@@ -1183,7 +1225,7 @@
     </div>
   {:else if view === "history"}
     <div class="library-toolbar">
-      <input class="library-search" bind:value={query} placeholder="Search visited pages" aria-label="Search history" />
+      <input class="library-search" value={query} oninput={scheduleSearch} placeholder="Search visited pages" aria-label="Search history" />
       <button onclick={() => (showClearDialog = true)}>Clear browsing data</button>
     </div>
     <div class="result-list">

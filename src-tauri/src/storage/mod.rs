@@ -69,7 +69,7 @@ fn open_connection(path: &std::path::Path) -> Result<Connection, String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create browser data directory: {error}"))?;
     }
-    let connection = Connection::open(path)
+    let mut connection = Connection::open(path)
         .map_err(|error| format!("could not open browser database: {error}"))?;
     connection
         .busy_timeout(Duration::from_secs(3))
@@ -80,7 +80,7 @@ fn open_connection(path: &std::path::Path) -> Result<Connection, String> {
     let _migration_guard = MIGRATION_LOCK
         .lock()
         .map_err(|_| "database migration lock is poisoned".to_string())?;
-    migrate(&connection)?;
+    migrate(&mut connection)?;
     Ok(connection)
 }
 
@@ -112,8 +112,12 @@ pub fn collect_omnibox_suggestions(
     Ok(suggestions)
 }
 
-fn migrate(connection: &Connection) -> Result<(), String> {
-    let version: i64 = connection
+fn migrate(connection: &mut Connection) -> Result<(), String> {
+    enable_write_ahead_logging(connection)?;
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| format!("could not begin browser database migration: {error}"))?;
+    let version: i64 = transaction
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| format!("could not read database schema version: {error}"))?;
     if version > 7 {
@@ -122,20 +126,16 @@ fn migrate(connection: &Connection) -> Result<(), String> {
         ));
     }
     if version == 0 {
-        connection
-            .execute_batch("PRAGMA journal_mode = WAL;")
-            .map_err(|error| format!("could not enable SQLite write-ahead logging: {error}"))?;
-        connection
+        transaction
             .execute_batch(
-                "BEGIN;
-                CREATE TABLE bookmark_folders (
+                "CREATE TABLE IF NOT EXISTS bookmark_folders (
                     id INTEGER PRIMARY KEY,
                     name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 120),
                     parent_id INTEGER REFERENCES bookmark_folders(id) ON DELETE CASCADE
                 );
-                CREATE UNIQUE INDEX bookmark_folders_sibling_name
+                CREATE UNIQUE INDEX IF NOT EXISTS bookmark_folders_sibling_name
                     ON bookmark_folders(ifnull(parent_id, 0), name COLLATE NOCASE);
-                CREATE TABLE bookmarks (
+                CREATE TABLE IF NOT EXISTS bookmarks (
                     id INTEGER PRIMARY KEY,
                     title TEXT NOT NULL CHECK(length(title) <= 512),
                     url TEXT NOT NULL UNIQUE CHECK(length(url) <= 4096),
@@ -143,16 +143,16 @@ fn migrate(connection: &Connection) -> Result<(), String> {
                     on_bar INTEGER NOT NULL DEFAULT 0 CHECK(on_bar IN (0, 1)),
                     created_at INTEGER NOT NULL
                 );
-                CREATE INDEX bookmarks_folder ON bookmarks(folder_id);
-                CREATE TABLE history (
+                CREATE INDEX IF NOT EXISTS bookmarks_folder ON bookmarks(folder_id);
+                CREATE TABLE IF NOT EXISTS history (
                     id INTEGER PRIMARY KEY,
                     url TEXT NOT NULL CHECK(length(url) <= 4096),
                     title TEXT NOT NULL DEFAULT '' CHECK(length(title) <= 512),
                     visited_at INTEGER NOT NULL
                 );
-                CREATE INDEX history_visited_at ON history(visited_at DESC);
-                CREATE INDEX history_url ON history(url);
-                CREATE TABLE downloads (
+                CREATE INDEX IF NOT EXISTS history_visited_at ON history(visited_at DESC);
+                CREATE INDEX IF NOT EXISTS history_url ON history(url);
+                CREATE TABLE IF NOT EXISTS downloads (
                     id INTEGER PRIMARY KEY,
                     url TEXT NOT NULL CHECK(length(url) <= 4096),
                     path TEXT NOT NULL CHECK(length(path) <= 4096),
@@ -160,71 +160,61 @@ fn migrate(connection: &Connection) -> Result<(), String> {
                     started_at INTEGER NOT NULL,
                     finished_at INTEGER
                 );
-                CREATE INDEX downloads_started_at ON downloads(started_at DESC);
-                CREATE TABLE settings (
+                CREATE INDEX IF NOT EXISTS downloads_started_at ON downloads(started_at DESC);
+                CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY CHECK(length(key) <= 120),
                     value TEXT NOT NULL CHECK(length(value) <= 4096)
                 );
-                CREATE TABLE session_tabs (
+                CREATE TABLE IF NOT EXISTS session_tabs (
                     id TEXT PRIMARY KEY CHECK(length(id) <= 64),
                     title TEXT NOT NULL CHECK(length(title) <= 512),
                     url TEXT NOT NULL CHECK(length(url) <= 4096),
                     position INTEGER NOT NULL,
                     is_active INTEGER NOT NULL CHECK(is_active IN (0, 1))
                 );
-                CREATE TABLE session_state (
+                CREATE TABLE IF NOT EXISTS session_state (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     revision INTEGER NOT NULL
                 );
-                INSERT INTO session_state(id, revision) VALUES (1, 0);
-                PRAGMA user_version = 1;
-                COMMIT;",
+                INSERT OR IGNORE INTO session_state(id, revision) VALUES (1, 0);
+                PRAGMA user_version = 1;",
             )
             .map_err(|error| format!("could not initialize browser database: {error}"))?;
     }
     if version < 2 {
-        connection
+        transaction
             .execute_batch(
-                "BEGIN;
-                CREATE TABLE site_permissions (
+                "CREATE TABLE IF NOT EXISTS site_permissions (
                     host TEXT PRIMARY KEY CHECK(length(host) BETWEEN 1 AND 253),
                     adblock_allowed INTEGER NOT NULL CHECK(adblock_allowed IN (0, 1))
                 );
-                PRAGMA user_version = 2;
-                COMMIT;",
+                PRAGMA user_version = 2;",
             )
             .map_err(|error| format!("could not update browser database schema: {error}"))?;
     }
     if version < 3 {
-        connection
-            .execute_batch(
-                "BEGIN;
-                PRAGMA user_version = 3;
-                COMMIT;",
-            )
+        transaction
+            .execute_batch("PRAGMA user_version = 3;")
             .map_err(|error| format!("could not update browser database schema: {error}"))?;
     }
     if version < 4 {
-        connection
+        transaction
             .execute_batch(
-                "BEGIN;
-                CREATE TABLE site_permission_grants (
+                "CREATE TABLE IF NOT EXISTS site_permission_grants (
                     origin TEXT NOT NULL CHECK(length(origin) BETWEEN 1 AND 2048),
                     permission TEXT NOT NULL CHECK(permission IN (
                         'camera', 'microphone', 'location', 'notifications', 'clipboard'
                     )),
                     PRIMARY KEY(origin, permission)
                 );
-                PRAGMA user_version = 4;
-                COMMIT;",
+                PRAGMA user_version = 4;",
             )
             .map_err(|error| format!("could not update browser database schema: {error}"))?;
     }
     if version < 5 {
-        connection
+        transaction
             .execute_batch(
-                "BEGIN;
-                CREATE TABLE user_scripts (
+                "CREATE TABLE IF NOT EXISTS user_scripts (
                     id INTEGER PRIMARY KEY,
                     name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 120),
                     match_pattern TEXT NOT NULL CHECK(length(match_pattern) BETWEEN 1 AND 1024),
@@ -233,16 +223,14 @@ fn migrate(connection: &Connection) -> Result<(), String> {
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
-                PRAGMA user_version = 5;
-                COMMIT;",
+                PRAGMA user_version = 5;",
             )
             .map_err(|error| format!("could not update browser database schema: {error}"))?;
     }
     if version < 6 {
-        connection
+        transaction
             .execute_batch(
-                "BEGIN;
-                CREATE TABLE tab_groups (
+                "CREATE TABLE IF NOT EXISTS tab_groups (
                     id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 64),
                     name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 64),
                     color TEXT NOT NULL CHECK(color IN (
@@ -250,14 +238,12 @@ fn migrate(connection: &Connection) -> Result<(), String> {
                         '#d49a2b', '#e17a32', '#d75059', '#788397'
                     ))
                 );
-                ALTER TABLE session_tabs
-                    ADD COLUMN group_id TEXT REFERENCES tab_groups(id) ON DELETE SET NULL;
-                PRAGMA user_version = 6;
-                COMMIT;",
+                PRAGMA user_version = 6;",
             )
             .map_err(|error| format!("could not update browser database schema: {error}"))?;
+        ensure_session_group_column(&transaction)?;
     }
-    connection
+    transaction
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS oneko_hidden_sites (
                     host TEXT PRIMARY KEY CHECK(length(host) BETWEEN 1 AND 253)
@@ -266,11 +252,80 @@ fn migrate(connection: &Connection) -> Result<(), String> {
         .map_err(|error| format!("could not create hidden-site settings: {error}"))?;
     if version > 6 {
         // Version 7 only added this table; reset the marker so version-6 builds can reopen the profile.
-        connection
+        transaction
             .pragma_update(None, "user_version", 6)
             .map_err(|error| format!("could not restore compatible database version: {error}"))?;
     }
-    ensure_history_search(connection)?;
+    ensure_history_search(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|error| format!("could not commit browser database migration: {error}"))?;
+    Ok(())
+}
+
+fn enable_write_ahead_logging(connection: &Connection) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let journal_mode =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+        match journal_mode {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => match connection.execute_batch("PRAGMA journal_mode = WAL;") {
+                Ok(()) => return Ok(()),
+                Err(error) if is_transient_database_lock(&error) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out enabling SQLite write-ahead logging: {error}"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not enable SQLite write-ahead logging: {error}"
+                    ))
+                }
+            },
+            Err(error) if is_transient_database_lock(&error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("timed out checking SQLite journal mode: {error}"));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(format!("could not inspect SQLite journal mode: {error}")),
+        }
+    }
+}
+
+fn is_transient_database_lock(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn ensure_session_group_column(connection: &Connection) -> Result<(), String> {
+    let has_group_id: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info('session_tabs') WHERE name = 'group_id'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("could not inspect session tab columns: {error}"))?;
+    if !has_group_id {
+        connection
+            .execute_batch(
+                "ALTER TABLE session_tabs
+                    ADD COLUMN group_id TEXT REFERENCES tab_groups(id) ON DELETE SET NULL;",
+            )
+            .map_err(|error| format!("could not add session tab group column: {error}"))?;
+    }
     Ok(())
 }
 
@@ -308,30 +363,28 @@ fn ensure_history_search(connection: &Connection) -> Result<(), String> {
 
     connection
         .execute_batch(
-            "BEGIN IMMEDIATE;
-            CREATE VIRTUAL TABLE history_search USING fts5(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(
                 title, url,
                 content='history',
                 content_rowid='id',
                 tokenize='trigram'
             );
-            CREATE TRIGGER history_search_insert AFTER INSERT ON history BEGIN
+            CREATE TRIGGER IF NOT EXISTS history_search_insert AFTER INSERT ON history BEGIN
                 INSERT INTO history_search(rowid, title, url)
                 VALUES (new.id, new.title, new.url);
             END;
-            CREATE TRIGGER history_search_delete AFTER DELETE ON history BEGIN
+            CREATE TRIGGER IF NOT EXISTS history_search_delete AFTER DELETE ON history BEGIN
                 INSERT INTO history_search(history_search, rowid, title, url)
                 VALUES ('delete', old.id, old.title, old.url);
             END;
-            CREATE TRIGGER history_search_update AFTER UPDATE ON history BEGIN
+            CREATE TRIGGER IF NOT EXISTS history_search_update AFTER UPDATE ON history BEGIN
                 INSERT INTO history_search(history_search, rowid, title, url)
                 VALUES ('delete', old.id, old.title, old.url);
                 INSERT INTO history_search(rowid, title, url)
                 VALUES (new.id, new.title, new.url);
             END;
             INSERT INTO history_search(history_search) VALUES ('rebuild');
-            INSERT INTO browser_features(name) VALUES ('history_trigram_search');
-            COMMIT;",
+            INSERT OR IGNORE INTO browser_features(name) VALUES ('history_trigram_search');",
         )
         .map_err(|error| format!("could not initialize history search index: {error}"))?;
     Ok(())
@@ -342,8 +395,8 @@ mod tests {
     use super::*;
     use crate::storage::{
         add_bookmark, create_bookmark_folder, delete_history_for_site, finish_download,
-        insert_download, list_bookmarks, list_downloads, list_history, record_history,
-        save_session, SessionSnapshot, SessionTab,
+        finish_download_for_request, insert_download, list_bookmarks, list_downloads, list_history,
+        record_history, save_session, SessionSnapshot, SessionTab,
     };
 
     fn test_connection() -> (tempfile::TempDir, Connection) {
@@ -448,6 +501,24 @@ mod tests {
     }
 
     #[test]
+    fn history_rejects_urls_over_the_schema_limit() {
+        let (_directory, connection) = test_connection();
+        let prefix = "https://example.com/";
+        let at_limit = format!("{prefix}{}", "a".repeat(4096 - prefix.len()));
+        record_history(&connection, &at_limit, "Maximum URL", 1_700_000_000)
+            .expect("record URL at schema limit");
+        let over_limit = format!("{at_limit}a");
+
+        assert_eq!(
+            record_history(&connection, &over_limit, "Long URL", 1_700_000_001).unwrap_err(),
+            "History URL is too long."
+        );
+        let history = list_history(&connection, None, 100).expect("list history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].url, at_limit);
+    }
+
+    #[test]
     fn download_state_and_session_are_persisted() {
         let (_directory, connection) = test_connection();
         let download_id = insert_download(
@@ -516,6 +587,53 @@ mod tests {
     }
 
     #[test]
+    fn download_completion_without_path_requires_a_unique_active_url() {
+        let (_directory, connection) = test_connection();
+        let url = "https://example.com/shared.zip";
+        let first_id = insert_download(&connection, url, "C:/Downloads/first.zip", 10)
+            .expect("record first matching download");
+        let second_id = insert_download(&connection, url, "C:/Downloads/second.zip", 11)
+            .expect("record second matching download");
+
+        assert!(
+            !finish_download_for_request(&connection, url, None, true, 20)
+                .expect("leave ambiguous downloads active")
+        );
+        let active_downloads = list_downloads(&connection, 10).expect("read active downloads");
+        assert_eq!(active_downloads.len(), 2);
+        assert!(active_downloads
+            .iter()
+            .all(|download| download.status == "downloading"));
+
+        assert!(finish_download_for_request(
+            &connection,
+            url,
+            Some("C:/Downloads/first.zip"),
+            true,
+            21,
+        )
+        .expect("finish the path-matched download"));
+        assert!(
+            finish_download_for_request(&connection, url, None, true, 22)
+                .expect("finish the only remaining active download")
+        );
+
+        let downloads = list_downloads(&connection, 10).expect("read completed downloads");
+        let first = downloads
+            .iter()
+            .find(|download| download.id == first_id)
+            .expect("first download remains recorded");
+        let second = downloads
+            .iter()
+            .find(|download| download.id == second_id)
+            .expect("second download remains recorded");
+        assert_eq!(first.status, "complete");
+        assert_eq!(first.finished_at, Some(21));
+        assert_eq!(second.status, "complete");
+        assert_eq!(second.finished_at, Some(22));
+    }
+
+    #[test]
     fn adblock_preferences_and_site_allowlist_are_stored() {
         let (_directory, connection) = test_connection();
         let version: i64 = connection
@@ -557,7 +675,7 @@ mod tests {
     fn existing_version_one_database_gets_later_schema_tables() {
         let directory = tempfile::tempdir().expect("temporary database directory");
         let path = directory.path().join("version-one.sqlite3");
-        let connection = Connection::open(path).expect("create version-one database");
+        let mut connection = Connection::open(path).expect("create version-one database");
         connection
             .execute_batch(
                 "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -572,7 +690,7 @@ mod tests {
             )
             .expect("create version-one schema");
 
-        migrate(&connection).expect("upgrade existing schema");
+        migrate(&mut connection).expect("upgrade existing schema");
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read database version");
@@ -617,6 +735,57 @@ mod tests {
             )
             .expect("check hidden Oneko sites table");
         assert_eq!(oneko_hidden_sites_exists, 1);
+    }
+
+    #[test]
+    fn migration_tolerates_existing_first_run_objects() {
+        let mut connection = Connection::open_in_memory().expect("open in-memory database");
+        connection
+            .execute_batch(
+                "CREATE TABLE session_state (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    revision INTEGER NOT NULL
+                 );
+                 INSERT INTO session_state(id, revision) VALUES (1, 42);",
+            )
+            .expect("create an object left by an interrupted first run");
+
+        migrate(&mut connection).expect("complete first-run migration");
+        let revision: i64 = connection
+            .query_row(
+                "SELECT revision FROM session_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read existing session state");
+        assert_eq!(revision, 42);
+    }
+
+    #[test]
+    fn concurrent_migrations_serialize_across_connections() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("concurrent-migrations.sqlite3");
+        let workers = (0..6)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut connection = Connection::open(path).expect("open migration connection");
+                    connection
+                        .busy_timeout(Duration::from_secs(3))
+                        .expect("set migration busy timeout");
+                    migrate(&mut connection).expect("run serialized migration");
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().expect("migration worker");
+        }
+
+        let connection = Connection::open(path).expect("reopen migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read migrated schema version");
+        assert_eq!(version, 6);
     }
 
     #[test]

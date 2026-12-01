@@ -217,13 +217,17 @@ pub async fn download_control(
     if download.status != "downloading" {
         return Err("Only active downloads can be controlled.".to_string());
     }
-    if !crate::tabs::control_download_operation(&app, &runtime, &download.path, &action)? {
+    if !crate::tabs::control_download_operation(&app, &runtime, &download.path, &action).await? {
         return Err("Download is no longer active.".to_string());
     }
     if action == "pause" {
-        runtime.set_paused(&download.path, true)?;
+        if let Err(error) = runtime.set_paused(&download.path, true) {
+            eprintln!("could not update paused state after pausing download: {error}");
+        }
     } else if action == "resume" {
-        runtime.set_paused(&download.path, false)?;
+        if let Err(error) = runtime.set_paused(&download.path, false) {
+            eprintln!("could not update paused state after resuming download: {error}");
+        }
     }
     Ok(())
 }
@@ -251,11 +255,7 @@ pub async fn download_open(
     let path = storage
         .with_connection(move |connection| {
             let download = get_download(connection, id)?;
-            let path = PathBuf::from(download.path);
-            if !path.is_file() {
-                return Err("The downloaded file is not available on disk.".to_string());
-            }
-            Ok(path)
+            path_for_completed_download(download)
         })
         .await?;
     app.opener()
@@ -272,16 +272,23 @@ pub async fn download_reveal(
     let path = storage
         .with_connection(move |connection| {
             let download = get_download(connection, id)?;
-            let path = PathBuf::from(download.path);
-            if !path.is_file() {
-                return Err("The downloaded file is not available on disk.".to_string());
-            }
-            Ok(path)
+            path_for_completed_download(download)
         })
         .await?;
     app.opener()
         .reveal_item_in_dir(path)
         .map_err(|error| format!("could not reveal downloaded file: {error}"))
+}
+
+fn path_for_completed_download(download: DownloadEntry) -> Result<PathBuf, String> {
+    if download.status != "complete" {
+        return Err("Only completed downloads can be opened or revealed.".to_string());
+    }
+    let path = PathBuf::from(download.path);
+    if !path.is_file() {
+        return Err("The downloaded file is not available on disk.".to_string());
+    }
+    Ok(path)
 }
 
 #[tauri::command]
@@ -385,4 +392,37 @@ pub fn record_download_finish(
     finished_at: i64,
 ) -> Result<bool, String> {
     finish_download_for_request(connection, url, path, success, finished_at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_path_requires_completed_status() {
+        let directory = tempfile::tempdir().expect("temporary download directory");
+        let path = directory.path().join("partial-download.bin");
+        std::fs::write(&path, b"incomplete").expect("write partial download");
+        let download = |status: &str| DownloadEntry {
+            id: 1,
+            url: "https://example.com/file".to_string(),
+            path: path.to_string_lossy().into_owned(),
+            status: status.to_string(),
+            started_at: 0,
+            finished_at: None,
+        };
+
+        assert_eq!(
+            path_for_completed_download(download("downloading")).unwrap_err(),
+            "Only completed downloads can be opened or revealed."
+        );
+        assert_eq!(
+            path_for_completed_download(download("failed")).unwrap_err(),
+            "Only completed downloads can be opened or revealed."
+        );
+        assert_eq!(
+            path_for_completed_download(download("complete")).expect("completed file path"),
+            path
+        );
+    }
 }

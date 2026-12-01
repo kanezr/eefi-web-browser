@@ -645,6 +645,12 @@
           "markdownDescription": "Enables the open_reopen_closed_tab command without any pre-configured scope."
         },
         {
+          "description": "Enables the page_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-page-status",
+          "markdownDescription": "Enables the page_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the print_page command without any pre-configured scope.",
           "type": "string",
           "const": "allow-print-page",
@@ -1189,6 +1195,12 @@
           "type": "string",
           "const": "deny-open-reopen-closed-tab",
           "markdownDescription": "Denies the open_reopen_closed_tab command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the page_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-page-status",
+          "markdownDescription": "Denies the page_status command without any pre-configured scope."
         },
         {
           "description": "Denies the print_page command without any pre-configured scope.",

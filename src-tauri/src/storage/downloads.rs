@@ -357,10 +357,10 @@ pub fn finish_download_for_request(
 ) -> Result<bool, String> {
     let download_id = connection
         .query_row(
-            "SELECT id FROM downloads
+            "SELECT MIN(id) FROM downloads
              WHERE url = ?1 AND status = 'downloading'
                AND (?2 IS NULL OR path = ?2)
-             ORDER BY id DESC LIMIT 1",
+             HAVING COUNT(*) = 1",
             params![url, path],
             |row| row.get::<_, i64>(0),
         )

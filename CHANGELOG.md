@@ -4,6 +4,102 @@ Notable changes to Eefi Browser are documented here. This changelog follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-01
+
+### Performance
+
+- Prune blocked-host counters and stale navigation generations every sleep
+  monitor tick.
+- Load the Library UI on demand when opening a manager view.
+- Apply active webview position and size together with one bounds update during
+  resize.
+- Combine ad-block, Oneko, and bookmark toolbar status into one IPC call per
+  navigation.
+- Use tab mutation responses to update browser state without redundant
+  `list_tabs` IPC calls.
+
+### Fixed
+
+- Await UI-thread download-control results asynchronously instead of blocking
+  Tokio workers on synchronous channels.
+- Ignore stale tab-selection responses so rapid clicks keep the browser chrome
+  aligned with the latest selection.
+- Keep tab state intact when closing its webview fails.
+- Serialize tab closing with the sleep monitor to prevent closing a tab while
+  it is being discarded.
+- Roll back failed Oneko settings saves so the shared SQLite connection does
+  not remain in an open transaction.
+- Match cosmetic document-start scripts against HTTPS URLs after HTTPS-only
+  upgrades, including frame navigations.
+- Load privacy preferences before creating the initial page so HTTPS-only and
+  third-party-cookie protections apply to its first navigation.
+- Log and default corrupt ad-block enabled and custom-list settings instead of
+  blocking ad-block preference commands.
+- Default corrupt privacy boolean settings to disabled and log the invalid
+  setting so they do not block privacy commands or clear-on-exit.
+- Cancel pending omnibox suggestion work when the browser component is
+  destroyed.
+- Restore the previously saved download directory when changing it fails.
+- Make Ctrl+F5 bypass the WebView2 cache while F5 remains a regular reload.
+- Track loading state per tab so switching tabs preserves the spinner and Stop
+  action for in-progress navigation.
+- Refresh per-site ad-block and Oneko toolbar state after SPA URL changes.
+- Handle bookmark-bar refresh errors to avoid unhandled rejections.
+- Prevent older message timers from clearing newer notifications.
+- Clear the tab drag source when dragging ends to prevent stale tab reordering.
+- Clear the custom-filter saving status when a save fails.
+- Separate the bookmark list folder filter from the editor's folder selection,
+  so editing does not change the active list filter.
+- Debounce library bookmark/history searches and ignore stale query responses.
+- Keep navigation results from background tabs from overwriting the active
+  tab's address bar.
+- Treat download pause-state tracking as best-effort after the native control
+  action succeeds.
+- Reject oversized history URLs before attempting to persist them.
+- Require downloads to be complete before opening or revealing their files.
+- Skip invalid persisted user-script rows so one bad entry does not block the
+  script listing or page injection.
+- Sweep stale updater helper and staged executable files at launch, while
+  preserving the current staged update and unrelated files.
+- Give each staged update executable a unique nonce so concurrent installs
+  cannot collide or remove one another's in-progress downloads.
+- Remove the fixed five-minute total timeout for update downloads so large
+  release assets can complete on slower connections; retain the connection
+  timeout and strict size and digest validation.
+- Avoid guessing which download finished when multiple active records share a
+  URL; URL-only completion now updates a record only when the match is unique.
+- Serialize SQLite schema migrations with an immediate write transaction and
+  tolerate already-created first-run objects when multiple app instances open
+  the same new profile.
+- Sweep crash-orphaned ad-block cache temp files and corrupt-cache quarantine
+  files at startup to prevent them accumulating indefinitely.
+- Treat cache files with future modification times as stale so clock skew does
+  not suppress ad-block filter refreshes.
+- Skip malformed procedural cosmetic rules individually so they do not prevent
+  other hide rules, supported cosmetic actions, or scriptlets from being
+  included in the page script.
+- Cap per-host blocked-request counters in each ad-block shard, evicting an
+  existing entry when the shard reaches capacity to bound long-running memory
+  use.
+- Retry ad-block filter-refresh startup when custom configuration cannot be read
+  or the HTTP client cannot be constructed, instead of permanently stopping
+  background filter updates.
+- Preserve custom ad-block filter configuration saves that race with startup
+  preference restoration instead of replacing them with stale database values.
+- Keep HTTPS-only mode from upgrading localhost, loopback, link-local, and
+  private-network hosts so local development servers and live-verification
+  fixtures continue to use HTTP.
+- Merge persisted site-permission grants with changes made while permissions are
+  loading, preserving unrelated grants instead of discarding all persisted data.
+- Remove navigation-generation tracking entries when tabs are closed to prevent
+  per-window state from growing over repeated tab lifecycles.
+- Continue restoring saved tabs when one tab has an invalid URL or cannot be
+  recreated; log the failed tab and preserve the successfully restored tabs and
+  active selection.
+- Bound the complete browser exit cleanup, including session flushing, privacy
+  preference loading, and profile-data clearing, with a five-second timeout so
+  a stalled cleanup cannot prevent the browser from exiting.
+
 ## [0.1.4] - 2026-11-28
 
 ### Added
