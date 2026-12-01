@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tunnel-wireguard-config-validate"
+description = "Enables the tunnel_wireguard_config_validate command without any pre-configured scope."
+commands.allow = ["tunnel_wireguard_config_validate"]
+
+[[permission]]
+identifier = "deny-tunnel-wireguard-config-validate"
+description = "Denies the tunnel_wireguard_config_validate command without any pre-configured scope."
+commands.deny = ["tunnel_wireguard_config_validate"]

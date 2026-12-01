@@ -20,8 +20,11 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+async-trait = "0.1"
 base64 = "0.22.1"
+boringtun = "0.7.1"
 futures-util = "0.3"
+getrandom = "0.3"
 psl = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
@@ -29,11 +32,13 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+smoltcp = { version = "0.12.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 tauri = { version = "2", features = ["unstable", "devtools"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
-tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "sync", "time"] }
 url = "2"
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"

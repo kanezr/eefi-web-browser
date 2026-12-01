@@ -5,6 +5,7 @@ mod oneko;
 mod privacy;
 pub mod storage;
 mod tabs;
+mod tunnel;
 mod update_apply;
 mod updater;
 
@@ -81,6 +82,19 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let tunnel_runtime = tauri::async_runtime::block_on(tunnel::TunnelRuntime::start())?;
+            app.manage(tunnel_runtime);
+            let proxy_url = app
+                .state::<tunnel::TunnelRuntime>()
+                .proxy_url()
+                .map_err(std::io::Error::other)?;
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Eefi Browser")
+                    .inner_size(1180.0, 780.0)
+                    .min_inner_size(760.0, 540.0)
+                    .proxy_url(proxy_url)
+                    .build()?;
             let adblock_service = adblock::AdblockService::new();
             let adblock_directory = app.path().app_data_dir()?.join("adblock");
             app.manage(adblock_service.clone());
@@ -98,12 +112,11 @@ pub fn run() {
             std::fs::create_dir_all(&download_directory)?;
             app.manage(storage::DownloadLocation::new(download_directory));
             app.manage(storage::DownloadRuntime::default());
-            let window = app
-                .get_window("main")
-                .ok_or("main browser window is missing")?;
             let main_webview = app
                 .get_webview("main")
                 .ok_or("main browser webview is missing")?;
+            tabs::attach_tunnel_proxy_auth(app.handle(), &main_webview)
+                .map_err(std::io::Error::other)?;
             main_webview.eval(&format!(
                 "window.__eefiOnekoBrowserUi=true;{}",
                 oneko::initialization_script()
@@ -143,8 +156,9 @@ pub fn run() {
                 download_location,
                 "1".to_string(),
                 WebviewUrl::External(initial_url),
-            );
-            window.add_child(
+            )
+            .map_err(std::io::Error::other)?;
+            window.as_ref().window().add_child(
                 builder,
                 tauri::LogicalPosition::new(0.0, 128.0),
                 tauri::LogicalSize::new(1180.0, 652.0),
@@ -152,6 +166,8 @@ pub fn run() {
             let initial_page = app
                 .get_webview("page-1")
                 .ok_or("initial page webview was not registered")?;
+            tabs::attach_tunnel_proxy_auth(app.handle(), &initial_page)
+                .map_err(std::io::Error::other)?;
             adblock::attach_to_webview(&initial_page, adblock, privacy)
                 .map_err(std::io::Error::other)?;
             tabs::attach_url_history_tracking(app_handle, &initial_page, state)
@@ -163,6 +179,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             tabs::list_tabs,
             tabs::active_tab_id,
+            tunnel::tunnel_status,
+            tunnel::tunnel_wireguard_config_validate,
+            tunnel::tunnel_wireguard_connect,
+            tunnel::tunnel_disconnect,
             tabs::toggle_page_devtools,
             tabs::open_page_print_dialog,
             tabs::toggle_reader_mode,
@@ -275,6 +295,9 @@ pub fn run() {
                 .clone();
             let cleanup_finished = exit_cleanup_finished.clone();
             tauri::async_runtime::spawn(async move {
+                if let Err(error) = app_handle.state::<tunnel::TunnelRuntime>().shutdown().await {
+                    eprintln!("could not stop browser tunnel proxy: {error}");
+                }
                 match run_exit_cleanup_with_timeout(std::time::Duration::from_secs(5), async {
                     match tabs::flush_session_on_exit(&app_handle).await {
                         Ok(()) => {}

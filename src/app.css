@@ -254,6 +254,35 @@ input:focus-visible {
   color: #e7b64f;
 }
 
+.tunnel-button.tunnel-connected,
+.tunnel-security-indicator {
+  color: #76c9a0;
+  background: rgb(118 201 160 / 12%);
+}
+
+.tunnel-button.tunnel-error,
+.tunnel-security-indicator.tunnel-error {
+  color: #ff8c70;
+  background: rgb(255 140 112 / 12%);
+}
+
+.tunnel-button.tunnel-connecting,
+.tunnel-security-indicator.tunnel-connecting {
+  color: #e7b64f;
+  background: rgb(231 182 79 / 12%);
+}
+
+.tunnel-security-indicator {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-size: 13px;
+}
+
 .adblock-button {
   position: relative;
   width: 31px;
