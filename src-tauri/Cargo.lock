@@ -967,7 +967,7 @@ name = "eefi-browser"
 version = "0.1.5"
 dependencies = [
  "adblock",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "psl",
  "reqwest 0.12.28",
