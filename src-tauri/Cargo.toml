@@ -20,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 futures-util = "0.3"
 psl = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
