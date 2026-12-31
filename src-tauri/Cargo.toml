@@ -14,12 +14,12 @@ name = "eefi_browser_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-adblock = { version = "0.13.6", default-features = false, features = ["resource-assembler"] }
+adblock = { version = "0.14.0", default-features = false, features = ["resource-assembler"] }
 serde_json = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 base64 = "0.23.1"
 futures-util = "0.3"
 psl = "2"
